@@ -27,8 +27,11 @@ frequencies whose whole track stays inside it):
 python -m strainer plan  --fmin 20 --fmax 2000 --tspan-days 246.1 -o bands.txt
 python -m strainer check --data-dir /path/to/files --ifo H1 --workers 16
 python -m strainer clean --data-dir /path/to/files --out-dir products/H1 --ifo H1 \
-       --bands-file bands.txt --workers 16 --skip-existing
+       --bands-file bands.txt --workers 64 --work-dtype float32 --work-dir /scratch --skip-existing
 ```
+
+Real runs belong on a cluster node: many cores and a scratch disk (`--work-dir`) with room for the
+conditioned strain and the output of all bands (0.85 TB for O4a H1, 20–2000 Hz, as float32).
 
 or give bands directly with `--band 100.68 0.1 --band 145.4 0.1`.
 
@@ -66,5 +69,5 @@ This writes:
 ## Tests
 
 ```bash
-pytest          # 68 tests, about 75 s
+pytest          # 77 tests, about 100 s
 ```

@@ -22,15 +22,18 @@ detect_gates_run(cond, GateParams, epoch, context=64) ──▶ [Gate]
 mean_psd (gate-free segments) ──▶ inband_shape per band ──▶ FFTChannelizer.set_shape    noise.py
           │
           ▼  all runs
-ConditionedStrain(runs, gates)    reader(gps, n): conditioned strain × gate window
+ConditionedStrain(runs, gates)    reader(gps, n): conditioned strain × gate window; weights(gps, n)
           │
-          ▼  per chunk of bands (≤ chunk_gb), blocks in parallel (pipeline._task_channelize)
+          ▼  blocks in parallel (pipeline._task_channelize); all bands in one pass if the scratch
+          │  disk holds their output, else per chunk of bands (one pass over the strain per chunk)
+fill_lines(block, w_gate, w_stretch) ──▶ strong lines put back into the block's gates   conditioning.py
 FFTChannelizer.band_from_spectrum ──▶ memory-mapped (n_bands_B, n) array per bandwidth   channelize.py
           │
           ▼  per band, parallel (pipeline._task_finalize)
-output_window (once per bandwidth) ──▶ window, mask;  x[window == 0] = 0
-estimate_noise ──▶ Sx per 1800 s, lines, sqrt_sx                                noise.py
-narrowband_veto, excess_power_veto ──▶ zero outliers; estimate_noise again
+output_window (once per bandwidth) ──▶ window, mask;  x = 0 in the gaps between stretches
+veto_band: narrowband_veto, excess_power_veto, repeated ──▶ zero outliers       noise.py
+estimate_noise ──▶ Sx per 1800 s, lines, broad lines, sqrt_sx
+segment_veto ──▶ drop segments > 100 x the band's median Sx, then estimate_noise again
           │
 BandProduct ──write_product──▶ H1_<fmin>-<fmax>Hz_<gps>-<dur>.h5               products.py
           │
@@ -52,26 +55,29 @@ export_rustyprune([products], out, tstart, duration, tseg) ──▶ data.npy, b
   - The rate is 2B by construction.
 - **One broadband step, then cheap per-band steps.**
   - Conditioning and gating run once per detector.
-  - One FFT per 7200 s block serves every band of a chunk.
+  - One FFT per 7200 s block serves every band (of a chunk, if the scratch disk cannot hold all bands at once).
   - The per-band work is a few thousand bins per block.
-- **Memory and disk.** Bounded by `chunk_gb` and `workers`, not by the number of bands or days. The conditioned strain stays in a private scratch folder (`work_dir/strainer-<ifo>-XXXX`), deleted afterwards; `work_dtype="float32"` halves it.
+- **Memory and disk.** Memory is bounded by `workers`, not by the number of bands or days. The conditioned strain and the channelizer output stay in a private scratch folder (`work_dir/strainer-<ifo>-XXXX`), deleted afterwards; `work_dtype="float32"` halves both. If half of the free scratch space cannot hold the output of all bands, they are done in chunks (`chunk_gb`), each a full pass over the strain.
 - **Fail early.** Settings, the band grid, Nyquist, existing products and bad strain are checked before the conditioning starts.
+- **Lines are kept, noise is gated.** A gate removes the broadband noise and the glitch; the narrowband content around strong lines is interpolated across it (`fill_lines`), so gates do not spread lines over their bands.
 - **Store, don't decide for the search.** Gaps are zero, as the searches expect. The weights, mask, per-segment noise, gates, vetoes, lines and usable source range are stored, so a later mask-aware or noise-weighted search can use them.
 
 ## Product file (HDF5, `FORMAT_VERSION = "2.0"`)
 
 | Item | Content |
 |---|---|
-| attrs | `ifo, fmin, band, fmax, fs (= 2B), f_het (= fmin), epoch, n0, gps_start, n_samples, sqrt_sx, variance, duty_factor`, convention strings, `fmin_exact`/`band_exact`, `guard_hz`, `flat_band`, `usable_source_band`, `usable_doppler_only`, `inband_shape`, `inband_gain_fmin/fmax`, `sqrt_sx_harmonic`, `sqrt_sx_median`, `variance_ratio`, `n_gates`, `n_vetoes`, `n_excess_vetoes`, `n_lines`, `near_gate_mean_z`, `near_edge_mean_z`, `far_mean_z`, `live_seconds`, dropped seconds, `cw_hwinj_on_fraction`, GWOSC anti-alias gain, `config` (JSON), channelizer and `gating_*` settings, git commit, versions |
+| attrs | `ifo, fmin, band, fmax, fs (= 2B), f_het (= fmin), epoch, n0, gps_start, n_samples, sqrt_sx, variance, duty_factor`, convention strings, `fmin_exact`/`band_exact`, `guard_hz`, `flat_band`, `usable_source_band`, `usable_doppler_only`, `inband_shape`, `inband_gain_fmin/fmax`, `sqrt_sx_harmonic`, `sqrt_sx_median`, `variance_ratio`, `n_gates`, `n_vetoes`, `n_excess_vetoes`, `n_segment_vetoes`, `n_lines`, `n_broad_lines`, `near_gate_mean_z`, `near_edge_mean_z`, `far_mean_z`, `live_seconds`, dropped seconds, `cw_hwinj_on_fraction`, GWOSC anti-alias gain, `config` (JSON), channelizer and `gating_*` settings, git commit, versions |
 | `data` | float64, sample k at `epoch + (n0 + k)/fs` |
 | `window` | float32, RMS of the strain window over each sample's slot |
 | `mask` | uint8, 1 where the slot is fully good |
 | `noise_segments/` | `gps_start, duration, duty, live, sx` (one-sided PSD per 1800 s) |
 | `spectrum/` | `freq, ratio, flat, excluded`: mean normalised power per 1/1800 Hz bin |
 | `lines/` | `freq, ratio` |
+| `broad_lines/` | `freq_lo, freq_hi, ratio` |
 | `gates/` | `gps_start, gps_end, gps_peak, peak_sigma` |
 | `vetoes/` | `gps_start, gps_end, peak_z` (narrowband outlier veto) |
 | `excess_vetoes/` | `gps_start, gps_end, mean_z` (excess-power veto) |
+| `segment_vetoes/` | `gps_start, duration, ratio` (dropped noise segments; ratio to the band's median Sx) |
 | `stretches/`, `dropped_stretches/`, `runs/`, `files/`, `gate_blocks/` | where the data came from |
 
 ## Extending

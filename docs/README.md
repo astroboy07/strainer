@@ -16,8 +16,8 @@ GWOSC files ─▶ runs of back-to-back files ─▶ DQ + injection bits ─▶ 
             ─▶ 10/15 Hz zero-phase high-pass ─▶ 8 s edge tapers
             ─▶ broadband gating (merged GPS gate list, 4 s gate tapers)
             ─▶ mean PSD ─▶ in-band flattening gain per band
-            ─▶ FFT channelizer (all bands, one FFT per 2 h block, chunked, parallel)
+            ─▶ FFT channelizer (all bands, one FFT per 2 h block, parallel; strong lines kept through gates)
             ─▶ per band: real series at 2B, heterodyned at fmin, epoch 1238319104
-            ─▶ window/mask, noise per 1800 s, lines, outlier veto, excess-power veto
+            ─▶ window/mask, noise per 1800 s, lines, outlier veto, excess-power veto, segment veto
             ─▶ H1_<fmin>-<fmax>Hz_<gps>-<dur>.h5 ─▶ export_rustyprune (data.npy, band.json)
 ```

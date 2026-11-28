@@ -2,7 +2,7 @@
 
 This is the reference for the cleaning that feeds the fully coherent all-sky
 CW searches (rustyprune, pyloki) over 20–2000 Hz. It describes the pipeline
-as of 2026-11-21 (v2 plus the fixes of ISSUES.md section A). The history of
+as of 2026-11-24 (v2 plus the fixes of ISSUES.md sections A and R). The history of
 the v1 → v2 redesign and its first validation is in `cleaning_report.md`.
 
 Contents:
@@ -27,7 +27,7 @@ data[n]    real float64 at exactly fs = 2B, sample n at t_n = epoch + n/(2B)
 window[n]  RMS of the strain window W(t) over sample n's slot (0 = no data)
 mask[n]    True if W = 1 over the whole slot
 sqrt_sx    one-sided noise ASD of the live data (one variance Sx*B per band)
-+ noise per 1800 s, line list, gate and veto lists, usable source band, all settings, git commit
++ noise per 1800 s, lines and broad lines, gate and veto lists, usable source band, all settings, git commit
 ```
 
 This is the Makefakedata_v5 convention rustyprune and pyloki are built on:
@@ -36,8 +36,9 @@ real, heterodyned at **fmin**, sampled at **2B**, one global **epoch**
 `A cos(2 pi f t + phi)` in the band appears as
 `A g(f) cos(2 pi (f - fmin)(t - epoch) + phi + 2 pi f epoch)`, where `g(f)`
 is the in-band flattening gain (§4.6, 1 almost everywhere above 40 Hz).
-Gaps are exactly zero. `export_rustyprune` turns products into rustyprune's
-`data.npy` + `band.json` (§4.11).
+Gaps between DQ-good stretches are exactly zero; inside a gate only the
+narrowband content of strong lines remains (§4.4). `export_rustyprune` turns
+products into rustyprune's `data.npy` + `band.json` (§4.11).
 
 ## 2. The chain in one picture
 
@@ -59,15 +60,17 @@ Gaps are exactly zero. `export_rustyprune` turns products into rustyprune's
  mean PSD of the gate-free conditioned strain ──▶ in-band flattening gain g(f) per band
    ▼
  FFT channelizer (parallel over 2 h blocks; one FFT per block serves every band) ── channelize.py
-   │ bands in chunks of <= chunk_gb, streamed to memory-mapped scratch
+   │ line fill: strong lines are put back into the block's gates (only the rest is gated)
+   │ output streamed to memory-mapped scratch; all bands in one pass if the scratch disk holds them
    ▼
  per band (parallel over bands) ──────────────────────────────────── pipeline.py, noise.py
-   │ window, mask (once per bandwidth); data = 0 where window = 0
-   │ noise Sx per 1800 s + lines
+   │ window, mask (once per bandwidth); data = 0 in the gaps between stretches
+   │ noise Sx per 1800 s + lines (narrow and broad)
    │ narrowband outlier veto (single samples, z > 25)
    │ excess-power veto (10 s - 5 min windows of raised in-band power)
    │ (both repeated until nothing new is found)
-   │ noise and lines; leakage diagnostics
+   │ noise and lines; segment veto (1800 s segments > 100 x the band's median noise are dropped)
+   │ leakage diagnostics
    ▼
  H1_<fmin>-<fmax>Hz_<gps>-<dur>.h5 ──▶ export_rustyprune ──▶ data.npy, band.json, mask.npy, ...
 ```
@@ -177,8 +180,38 @@ products. `python -m strainer check` runs only this step.
   crossing, with **4 s Hann tapers** outside. Short tapers (0.25 s) spread
   violin-mode lines over ±1 Hz at every gate; 4 s confines that to the line's
   own neighbourhood (§6.3). Cost: 0.75 % of the duty factor.
+- **Short stretches.** A file whose stretches are all too short for a PSD of
+  their own (under 24 s) is whitened by the run's median PSD (ISSUES.md R6).
 - **CW signals** never seed a gate (whitened amplitude ≤ 0.03σ) and lose
   nothing but the gated time.
+- **Strong lines are kept through the gates (line fill, `fill_lines`,
+  ISSUES.md R1).** Multiplying the strain by a gate also removes every line
+  for ~10 s, which spreads the line's power over about ±0.25 Hz. With one
+  gate per 1800 s, a line 1e6 times the floor (power, 1800 s bins) raises the
+  noise of its own band 6 times, a line 1e8 times the floor 500 times. So
+  when the channelizer reads a 2 h block:
+
+  ```
+  strong bins M : block periodogram, summed over +-5 mHz, > 3000 x the local floor of one bin
+                  (floor: lower quartile of 0.25 Hz chunks)
+  L             : content of the gated block restricted to M, interpolated across the gates
+                  (Papoulis-Gerchberg: restrict the spectrum to M, put the result where the
+                   window is below 1, repeat 3 times)
+  block         : w_stretch w_gate x  +  (1 - w_gate) w_stretch L
+  ```
+
+  What a gate spreads is set by a line's total power, so the test sums the
+  power around each bin: 3000 in a 2 h block is a line with the power of
+  0.42 Hz of noise, which the gates would spread as about 1 % of the floor.
+  A line one bin wide and a line that wanders over 20 mHz count the same.
+
+  Only gated data go in, so nothing of a glitch comes back, and what does come
+  back is confined to within a few mHz of lines that are listed anyway. A CW
+  signal or hardware injection is far too weak to be in M. Blocks without a
+  gate or without a strong line are not touched. The window and mask are
+  unchanged: they describe the broadband noise. What remains is the leakage
+  from the ends of the DQ stretches, where the line really switches off
+  (§7). `GateParams.line_fill = False` turns it off.
 
 ### 4.5 Scratch data
 The conditioned strain is written to a private scratch folder
@@ -186,8 +219,16 @@ The conditioned strain is written to a private scratch folder
 another job, deleted at the end, also when the job fails or is stopped with
 SIGTERM (only SIGKILL or a crash of the machine leaves it; then delete it by
 hand when no job runs). Gates are applied when the channelizer
-reads it. `work_dtype="float32"` halves it (rounding ≤ 1e-5 of the in-band
-rms, §6.4).
+reads it. `work_dtype="float32"` halves the scratch arrays, the conditioned
+strain and the channelizer output (rounding ≤ 1e-5 of the in-band rms, §6.4;
+products are float64 either way).
+
+The channelizer output of all bands is held in scratch at once if half of
+the free space of the scratch disk allows it (`chunk_gb = None`). Otherwise
+the bands are split into chunks, and **every chunk reads, gates and
+transforms all the strain again** (ISSUES.md R3): for all 9,137 O4a bands,
+1.21 TB of float64 output (0.61 TB as float32) in one pass, against 152
+passes with the old fixed 8 GB chunks. The log states the number of passes.
 
 ### 4.6 In-band flattening (`noise.mean_psd`, `noise.inband_shape`, `FFTChannelizer.set_shape`)
 The searches use one variance per band, so the noise must be white inside the
@@ -230,7 +271,9 @@ x   = 2 Re[ e^{-2 pi i fmin (s_b - t0)} M ifft(Y) ]   keep the central hop
 ### 4.8 Window and mask (`output_window`)
 Sample n stands for the slot `[t_n − 1/(4B), t_n + 1/(4B))`. `window` is the
 RMS of `W(t) = stretch × edge taper × gates` over the slot; `mask` is True
-only if W ≡ 1 over the slot. Samples with window 0 are set to 0. Computed
+only if W ≡ 1 over the slot. Samples in the gaps between stretches are set
+to exactly 0; samples inside a gate hold what the line fill put back (§4.4;
+about 1e-6 of the noise in bands with no strong line nearby). Computed
 once per bandwidth, linear in the number of gates (0.2 s for 8,500 gates
 over 180 days).
 
@@ -247,6 +290,14 @@ normal (§6.3); for a weak CW the effect is negligible.
   own Sx) against a running-median baseline: a run of bins is a line if one
   bin exceeds the baseline at false-alarm probability 1e-3 per product (exact
   Gamma tail for the number of segments), extended while above a looser level.
+- **Broad lines** (`find_broad_lines`, ISSUES.md R2). A feature wider than
+  about half the 17 mHz baseline (the wandering 60 Hz mains line) follows that
+  baseline and was taken for the noise floor. A second pass uses a wide
+  baseline, the running lower quartile over 0.25 Hz (the whole band if
+  narrower): runs of bins above 1.25 times it whose peak exceeds 1.5 times it
+  (and the significance level above) are flagged, stored in the `broad_lines`
+  table (`freq_lo`, `freq_hi`, `ratio`) and kept out of Sx. A bump 10 times
+  the floor and 20 mHz wide: Sx was 3.05 times the floor, now 1.04.
 - **Sx per segment** = mean power of the bins outside lines and their
   skirts; lines and Sx are iterated.
 - `sqrt_sx` = √(live-time mean of Sx): with one variance (the searches
@@ -260,7 +311,8 @@ stationary line raises it and is never vetoed):
   (±1 sample). P(z > 25) = 5.7e-7 per sample for Gaussian noise.
 - **Excess-power veto:** windows of 10, 30, 100 and 300 s whose mean z
   exceeds the χ² level of false-alarm 1e-3 per band and length are zeroed,
-  shortest first. This removes episodes of raised in-band noise lasting
+  shortest first. A window needs 75 % live samples and is tested against the
+  level for its own live count (ISSUES.md R5). This removes episodes of raised in-band noise lasting
   seconds to minutes (scattered light at 20–60 Hz) that no single sample shows.
 
 - **Repeated until nothing new is found** (`veto_band`, usually 1–2 passes,
@@ -269,19 +321,40 @@ stationary line raises it and is never vetoed):
   core; each pass recomputes s² without the samples vetoed so far. Found on
   O4a: in a 0.5 Hz band at 1001.7 Hz, samples at z ≈ 12,000 survived one pass.
 
-A CW signal is far below the noise per sample and per window, so neither veto
-touches it.
+- **Segment veto** (`segment_veto`, ISSUES.md R9), after the two above: a
+  1800 s noise segment whose Sx is more than `segment_ratio` = 100 times the
+  band's median segment Sx is dropped whole (data and window 0, listed in
+  the `segment_vetoes` table), and the noise is estimated again. In a band
+  with a strong line a few segments carry most of the noise power: the line
+  rings up at the start of a lock (violin modes) or is switched for a test.
+  The two vetoes above cannot remove them, because s² follows the segment.
+  Segments with less than half their data are tested too, with the same
+  periodogram normalised by the data they hold: they have no Sx of their
+  own and are not in `sqrt_sx`, but they are the starts and ends of locks,
+  where lines ring most, and the search sees them.
+  At 100 times the median nothing else is touched: no segment goes in
+  ordinary bands, and a handful at 24 Hz, where Sx varies 3–8 times between
+  segments.
+
+A CW signal is far below the noise per sample and per window, and a line it
+makes is kept out of Sx, so no veto touches it.
 
 ### 4.11 Products and export (`products.py`)
 - One HDF5 file per detector and band, written under a unique temporary name
   and linked into place (a crash leaves nothing; a parallel job's product is
   never silently replaced).
 - Diagnostics per band: `near_gate_mean_z`, `near_edge_mean_z`, `far_mean_z`
-  (1 for clean data), `n_vetoes`, `n_excess_vetoes`, `variance_ratio`,
-  `n_lines`, the GWOSC anti-alias gain at the band edges.
+  (1 for clean data), `n_vetoes`, `n_excess_vetoes`, `n_segment_vetoes`,
+  `variance_ratio`, `n_lines`, `n_broad_lines`, the GWOSC anti-alias gain at
+  the band edges.
+- Each product stores the settings with its own band only, plus
+  `n_bands_in_run` and `bands_sha256` of the run's band list (the full list
+  in every product was 5.2 GB over 9,137 products; ISSUES.md R4).
 - `export_rustyprune(products, out, tstart, duration, tseg)` writes
   `data.npy` (`<f8`, one row per detector), `band.json` (only keys rustyprune
-  accepts), `mask.npy`, `window.npy`, `strainer_meta.json`. It refuses:
+  accepts), `mask.npy`, `window.npy`, `strainer_meta.json` (with the amplitude
+  gains `inband_shape` and `gwosc_antialias_gain_*` per detector, needed to
+  turn an estimated amplitude into h0; ISSUES.md R8). It refuses:
   a `tstart` other than 1238319104 (rustyprune ignores it), a band that is not
   k/10 Hz, a span without live data or noise estimate, any existing output
   file. `sqrt_sx` is computed over the exported span from the per-segment noise.
@@ -293,17 +366,23 @@ pip install -e .                                   # or PYTHONPATH=<repo>
 python -m strainer plan  --fmin 20 --fmax 2000 --tspan-days 246.1 -o bands.txt   # whole run (O4a)
 python -m strainer check --data-dir DATA --ifo H1 --workers 32
 python -m strainer clean --data-dir DATA --out-dir OUT --ifo H1 --bands-file bands.txt \
-       --workers 64 --work-dtype float32 --chunk-gb 16 --skip-existing
+       --workers 64 --work-dtype float32 --work-dir SCRATCH --skip-existing
 python -m strainer export OUT/H1_100.68-100.78Hz_*.h5 --out-dir ROOT_frames \
        --tstart 1238319104 --duration 345600 --tseg 86400
 ```
 
 - `--workers N`: conditioning (per run), strain check (per file),
   channelizing (per block) and the per-band steps (per band) run in N
-  processes. Memory: about 1 GB per worker for channelizing, up to ~2 GB per
-  worker for a 1 Hz band over 250 days in the per-band step.
-- `--chunk-gb`: channelizer output held at once in scratch; the FFTs are
-  repeated per chunk.
+  processes. Memory: about 2 GB per worker for channelizing (with the line
+  fill), up to ~2 GB per worker for a 1 Hz band over 250 days in the
+  per-band step.
+- The code is meant to run on a cluster node (many cores, a large scratch
+  disk); the laptop is for editing and the unit tests.
+- `--work-dir`: scratch parent, on a disk with room for the conditioned
+  strain (227 GB for O4a H1 as float32) plus the channelizer output (0.61 TB
+  for all 9,137 bands as float32). With less room the bands are processed in
+  several passes over the strain (§4.5); `--chunk-gb` sets the size of a pass
+  by hand.
 - `--skip-existing`: resume an interrupted job (conditioning is redone).
 - Scripts that call `run_pipeline` with `workers > 1` on macOS must use
   `if __name__ == "__main__":` (spawned workers re-import the script).
@@ -311,17 +390,21 @@ python -m strainer export OUT/H1_100.68-100.78Hz_*.h5 --out-dir ROOT_frames \
 
 On marvin (192 cores, 755 GB): code in `/SMALLDATA/saifa/strainer/code`,
 Python in `/SMALLDATA/saifa/strainer/env`, runs in
-`/SMALLDATA/saifa/strainer/runs`. See §6.4 for the full-scale timing.
+`/SMALLDATA/saifa/strainer/runs`. See §6.4 and §6.5 for the full-scale timing.
 
 ## 6. Validation
 
 ### 6.1 Unit tests
-`pytest` (68 tests): channelizer gain, aliasing, phase, chunking, half-cycle
+`pytest` (77 tests): channelizer gain, aliasing, phase, chunking, half-cycle
 blocks; high-pass; gating (glitches, file-boundary transients, storms,
-short stretches); window; noise level, lines, both vetoes, flattening fit and
-gain, iterated vetoes; band planner; product round trip; export checks; end
-to end with workers and chunks (bit-identical to serial), scratch isolation,
-SIGTERM cleanup, resume, strain check, injection bits, CLI.
+short stretches, a lone short stretch); line fill (a strong line through
+gates and a DQ gap; a 20 mHz wide line; end to end with glitches); window;
+noise level, lines, broad lines and no false ones, both vetoes (partly live
+windows), the segment veto (alone and end to end), flattening
+fit and gain, iterated vetoes; band planner; product round trip; export
+checks and gains; end to end with workers and chunks (bit-identical to
+serial), float32 scratch, scratch isolation, SIGTERM cleanup, resume, strain
+check, injection bits, CLI.
 
 ### 6.2 Hardware injections, O3a H1, 5.8 days
 Known-template JKS F-statistic on the products (`scripts/validation/hwinj_recovery.py`):
@@ -402,6 +485,47 @@ must veto those frequencies. This run used the code before the flattening
 safety limit (§4.6), so a few line-dominated bands there carry large in-band
 gains (up to 12); the current code leaves those bands unflattened.
 
+### 6.5 Strong-line bands, O4a H1 on marvin (2026-11-24)
+All of O4a H1 again, 100 bands: 94 around strong lines with controls (24,
+33.4, 60, 77.7, 99.6, 102.13, 150, 283.9, 410.3, 507–510, 999–1001, 1083.7,
+1497–1498.5 Hz) and the bands of six hardware injections. Three runs:
+gates only, with the line fill (§4.4; its first version, which judged a
+line by its peak bin), and the final code with the segment veto as well
+(§4.10). Scripts and logs: `/SMALLDATA/saifa/strainer/runs/o4a_r1*`.
+
+sqrt_sx (1e-24 /√Hz):
+
+| Band (Hz) | what is in it | gates only | + line fill | + segment veto | data dropped |
+|---|---|---|---|---|---|
+| 77.53–77.63 | nothing (control) | 5.17 | 5.17 | 5.17 | 0 |
+| 102.07–102.17 | calibration line, 1e8 times stronger for some hours | 27.0 | 20.0 | 4.75 | 0.13 % |
+| 507.26–507.56 | violin modes | 455 | 76.9 | 10.4 | 4.4 % |
+| 508.26–508.56 | violin modes | 2,998 | 457 | 16.1 | 16.2 % |
+| 999.92–1000.42 | violin harmonics | 321 | 42.0 | 12.8 | 2.0 % |
+| 1497.17–1497.87 | violin harmonics | 41.5 | 20.0 | 12.5 | 0.4 % |
+
+- **Line fill** (final code against gates only). In the 102.13 Hz band,
+  1800 s segments that contain gates and nothing else went from 1.92 to 0.98
+  times the floor. In floor-level bands next to the lines the narrowband
+  vetoes fell from 8,033 to 1,687 (1000.44 Hz), 5,017 to 343 (999.66 Hz),
+  3,833 to 529 (507.76 Hz), and the power next to gates from 2.49, 1.78,
+  1.62 times normal to 1.21, 0.95, 1.02. Next to the 60 Hz mains line
+  (59.79, 60.10 Hz): 1.19, 1.20 → 1.06, 1.06. Bands without a strong line
+  are unchanged to four digits.
+- **Segment veto.** 55 of the 94 line-run bands lose nothing, among them
+  every control band, and so do the six injection bands. Afterwards sqrt_sx
+  is 1.0–1.3 times the median segment's in ordinary bands, up to 1.6 next
+  to violin lines and 1.5–2.7 in violin bands (it was up to 70).
+- **Broad lines.** The mains line is listed as broad lines in eight of the
+  ten bands between 59.67 and 60.32 Hz (up to 28 times the local floor);
+  the control bands have none.
+- **Hardware injections** P05, P06, P16, P01, P04, P14: amplitudes 0.956,
+  0.981, 0.962, 0.970, 1.004, 0.981 and phases within 0.05 rad, the same
+  as in §6.4.
+- **Time:** conditioning 8 min, channelizing with the line fill 27–35 min
+  (4 min without), per-band steps 1.5 min, 64 workers; 77 unit tests pass
+  on marvin.
+
 ## 7. What the search must still do, and known limits
 
 - **Usable range (A2):** search only `usable_source_band` of each product;
@@ -412,14 +536,34 @@ gains (up to 12); the current code leaves those bands unflattened.
   O4a data need a real-data `prepare` or that `tstart`.
 - **Per-segment noise (D5):** Sx varies 3–8× between segments below 40 Hz;
   `noise_segments` is stored for a noise-weighted search.
-- **Residual low-frequency tails:** at 20–31 Hz, 4σ outliers stay at 6–10×
-  Gaussian (E[z²]/3 up to 1.25) after both vetoes, on O3a and O4a alike;
-  episodes shorter than ~10 s cannot be resolved in a 0.1 Hz band (5 s per
-  sample). Expect a heavier 2F tail there and calibrate thresholds on
-  off-source data.
-- **Violin-mode regions:** next to gates the mean noise power is up to 1.6–2.2
-  times normal in a few floor-level bands near 510, 1000 and 1500 Hz (it was
-  up to 48 times before the taper change).
+- **Residual low-frequency tails (ISSUES.md A17):** at 20–31 Hz, 4σ
+  outliers stay at 6–10× Gaussian (E[z²]/3 up to 1.25) after the vetoes, on
+  O3a and O4a alike. Measured on O4a
+  (`scripts/validation/lowfreq_noise_tracking.py`): the noise level itself
+  moves within seconds; the power at 20–32 Hz in 4 s windows is above 1.5
+  times the file median 19 % of the time and above 2 times 7 % of the time.
+  A veto is the wrong tool (at 1e-9 it would remove 18 % of the time and
+  leave 4–8×). Dividing each band by a local noise level (pooled over ±2 Hz
+  and 10 s) brings the outliers to 1.0–3.1× with no data lost and 0–2 % of
+  SNR² lost; it is not built, because it puts a time-dependent
+  gain on the data. Until then expect a heavier 2F tail there and calibrate
+  thresholds on off-source data.
+- **Strong-line bands:** the line fill keeps a line through the gates only
+  if it is narrow in a 2 h block; one that wanders fast or is wider than
+  ~50 mHz is partly kept (59.86–60.04 Hz: power next to gates 1.09–1.14
+  times normal). At the ends of DQ stretches a line really switches off, and
+  that still spreads it. Violin bands lose 1–16 % of their data to the
+  segment veto and stay 1.5–2.7 times above their median segment; the lines
+  themselves ring up and down, so the search must veto those frequencies.
+- **Segment veto:** a piece of a segment shorter than 90 s, or in a band
+  where lines leave too little free bandwidth (59.98–60.08 Hz), cannot be
+  measured and stays.
+- **Line fill cost:** six more FFTs per 2 h block (27–35 min instead of 4
+  for a pass over O4a on 64 workers).
+- **Line fill next to a much stronger line:** a line below 1 % of the
+  strongest one within 0.25 Hz is not kept (the condition that keeps the
+  gates' own leakage out). At 1000.44 Hz the power next to gates is 1.21
+  times normal; the first version of the test gave 1.14.
 - **Near 2 kHz:** GWOSC 4 kHz data are attenuated by the anti-alias filter
   (0.78 at 1.7 kHz, 0.0071 at 1.99 kHz in amplitude); SNR is kept, absolute
   amplitudes need `gwosc_antialias_gain`. Gating sees only up to 1.7 kHz.
@@ -438,7 +582,7 @@ gains (up to 12); the current code leaves those bands unflattened.
 | `dq_flags` | DATA, NO_STOCH_HW_INJ, NO_DETCHAR_HW_INJ | `PipelineConfig` |
 | `epoch` | 1238319104 | `PipelineConfig` |
 | `gate_context` | 64 s | `PipelineConfig` |
-| `workers`, `chunk_gb`, `work_dtype` | 1, 8 GB, float64 | `PipelineConfig` |
+| `workers`, `chunk_gb`, `work_dtype` | 1, None (half of the free scratch space), float64 | `PipelineConfig` |
 | `bad_strain`, `skip_existing` | raise, False | `PipelineConfig` |
 | high-pass | 10/15 Hz, 120 dB | `GateParams.hp_*` |
 | `edge_taper`, `min_stretch` | 8 s, 16 s | `GateParams` |
@@ -446,12 +590,15 @@ gains (up to 12); the current code leaves those bands unflattened.
 | `threshold`, `low_threshold` | 20σ, 6σ | `GateParams` |
 | `gate_pad`, `gate_taper` | 0.25 s, 4 s | `GateParams` |
 | `ref_psd` | True | `GateParams` |
+| `line_fill`, `line_fill_min_ratio`, `line_fill_halfwidth`, `line_fill_iterations` | True, 3000, 5 mHz, 3 | `GateParams` |
 | `kernel_length`, `hop`, `atten_db`, `edge` | 3600 s, 3600 s, 120 dB, inside | `ChannelizerParams` |
 | `flatten`, `flatten_psd_seg`, `flatten_min` | True, 128 s, 1 % | `ChannelizerParams` |
 | noise `segment`, `min_duty`, `taper_beta` | 1800 s, 0.5, 16 | `NoiseParams` |
 | `line_false_alarm`, `line_extend_false_alarm`, `baseline_bins` | 1e-3, 0.05, 31 | `NoiseParams` |
+| `broad_min_ratio`, `broad_extend_ratio`, `broad_baseline_hz` | 1.5, 1.25, 0.25 Hz | `NoiseParams` |
 | veto `seed`, `extent`, `pad` | 25, 9, 1 | `VetoParams` |
 | `excess_scales`, `excess_false_alarm` | 10, 30, 100, 300 s; 1e-3 | `VetoParams` |
+| `segment_ratio` | 100 (None: off) | `VetoParams` |
 | planner `D`, `fdot` range, `min_efficiency` | 1.06e-4, [−1e-9, 0] Hz/s, 0.5 | `plan_bands` |
 
 Every product records all of these in its `config` attribute.
