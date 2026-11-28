@@ -3,7 +3,7 @@
 MFDv5 (the generator behind rustyprune's and pyloki's synthetic data) can
 write the same noise-free CW both broadband (fmin = 0, Band = 2048 Hz, i.e.
 4096 Hz strain) and narrowband (heterodyned at fmin, sampled at 2B). Feeding
-the broadband series through readLIGO's channelizer with t0 = tstart must give
+the broadband series through strainer's channelizer with t0 = tstart must give
 the narrowband series sample for sample. The comparison uses the interior of
 the record (L/2 = 1800 s from each end), since the broadband record is
 truncated there and MFDv5 has no edge.
@@ -27,7 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
-from readligo import FFTChannelizer
+from strainer import FFTChannelizer
 
 T0, DUR = 1238319104, 14400
 SOURCE = "{Alpha=2.5; Delta=0.4; Freq=100.7325; f1dot=-1e-10; h0=1e-22; cosi=0.3; psi=0.7; phi0=0.0; refTime=1238326304}"

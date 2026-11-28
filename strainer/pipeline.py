@@ -31,12 +31,12 @@ Steps 2-4 run in parallel over files and runs, step 5 over blocks and steps
 
 Usage::
 
-    from readligo import BandSpec, PipelineConfig, run_pipeline
+    from strainer import BandSpec, PipelineConfig, run_pipeline
     cfg = PipelineConfig(data_dir=..., out_dir=..., ifo="H1",
                          bands=[BandSpec(100.68, 0.1), BandSpec(145.4, 0.1)])
     paths = run_pipeline(cfg)
 
-or ``python -m readligo clean --help``.
+or ``python -m strainer clean --help``.
 """
 from __future__ import annotations
 
@@ -513,7 +513,7 @@ def run_pipeline(cfg: PipelineConfig) -> list[Path]:
 
     made_parent = not cfg.work_path.exists()
     cfg.work_path.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=f"readligo-{cfg.ifo}-", dir=cfg.work_path))  # ISSUES.md A1
+    work = Path(tempfile.mkdtemp(prefix=f"strainer-{cfg.ifo}-", dir=cfg.work_path))  # ISSUES.md A1
     logger.info("scratch folder %s", work)
     stop = _stop_on_sigterm()
     stop.__enter__()

@@ -54,7 +54,7 @@ export_rustyprune([products], out, tstart, duration, tseg) ──▶ data.npy, b
   - Conditioning and gating run once per detector.
   - One FFT per 7200 s block serves every band of a chunk.
   - The per-band work is a few thousand bins per block.
-- **Memory and disk.** Bounded by `chunk_gb` and `workers`, not by the number of bands or days. The conditioned strain stays in a private scratch folder (`work_dir/readligo-<ifo>-XXXX`), deleted afterwards; `work_dtype="float32"` halves it.
+- **Memory and disk.** Bounded by `chunk_gb` and `workers`, not by the number of bands or days. The conditioned strain stays in a private scratch folder (`work_dir/strainer-<ifo>-XXXX`), deleted afterwards; `work_dtype="float32"` halves it.
 - **Fail early.** Settings, the band grid, Nyquist, existing products and bad strain are checked before the conditioning starts.
 - **Store, don't decide for the search.** Gaps are zero, as the searches expect. The weights, mask, per-segment noise, gates, vetoes, lines and usable source range are stored, so a later mask-aware or noise-weighted search can use them.
 

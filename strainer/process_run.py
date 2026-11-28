@@ -1,6 +1,6 @@
 """v1 batch driver: one output file per raw file and band (kept for comparison).
 
-New work should use :func:`readligo.run_pipeline` (``python -m readligo clean``).
+New work should use :func:`strainer.run_pipeline` (``python -m strainer clean``).
 """
 import os
 from collections.abc import Mapping
@@ -19,8 +19,8 @@ from .provenance import provenance_attrs
 DETECTORS = ("H1", "L1")
 
 #: Default directories come from these environment variables (ISSUES.md E8).
-DATA_DIR_ENV = "READLIGO_DATA_DIR"
-OUT_DIR_ENV = "READLIGO_OUT_DIR"
+DATA_DIR_ENV = "STRAINER_DATA_DIR"
+OUT_DIR_ENV = "STRAINER_OUT_DIR"
 
 
 def _dir_from_env(value: str | Path | None, env: str) -> Path:
@@ -121,7 +121,7 @@ def process_ligo_files(
     overwrite: bool = False,
     loss_stats: bool = True,
 ) -> None:
-    """Run the v1 chain on every file in *data_dirname* (default ``$READLIGO_DATA_DIR``).
+    """Run the v1 chain on every file in *data_dirname* (default ``$STRAINER_DATA_DIR``).
 
     ``bound`` defaults to 15, the value the stored v1 products were made with
     (ISSUES.md V1); it is recorded in each output.

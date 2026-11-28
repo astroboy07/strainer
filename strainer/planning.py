@@ -25,7 +25,7 @@ itself to the usable range (rustyprune today searches the whole band).
 
 Command line::
 
-    python -m readligo plan --fmin 20 --fmax 2000 --tspan-days 246.1 > bands.txt
+    python -m strainer plan --fmin 20 --fmax 2000 --tspan-days 246.1 > bands.txt
 """
 from __future__ import annotations
 

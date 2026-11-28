@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 
 from fakegwosc import make_dataset, write_file
-from readligo import BandSpec, GateParams, PipelineConfig, read_product, run_pipeline
-from readligo.inventory import contiguous_runs, scan_directory
+from strainer import BandSpec, GateParams, PipelineConfig, read_product, run_pipeline
+from strainer.inventory import contiguous_runs, scan_directory
 
 EPOCH = 1238319104
 P = GateParams(white_fhi=400.0)
@@ -54,7 +54,7 @@ def test_end_to_end(tmp_path: Path) -> None:
     # the 1 Hz control band has the input noise level
     q = read_product(paths[1])
     assert abs(q.sqrt_sx / 1e-23 - 1) < 0.03
-    assert q.attrs["readligo_git_commit"]
+    assert q.attrs["strainer_git_commit"]
     with pytest.raises(FileExistsError):
         run_pipeline(_cfg(raw, tmp_path / "out"))
 
@@ -88,7 +88,7 @@ def test_work_dir_is_private_and_parallel_matches_serial(tmp_path: Path) -> None
     before = sorted(q.name for q in raw.iterdir())
     a = run_pipeline(_cfg(raw, tmp_path / "o1", work_dir=tmp_path / "root"))
     assert sorted(q.name for q in raw.iterdir()) == before
-    assert not any(q.name.startswith("readligo-") for q in (tmp_path / "root").iterdir())
+    assert not any(q.name.startswith("strainer-") for q in (tmp_path / "root").iterdir())
     b = run_pipeline(_cfg(raw, tmp_path / "o2", workers=2, chunk_gb=1e-9))  # one band per chunk
     for pa, pb in zip(a, b):
         qa, qb = read_product(pa), read_product(pb)
@@ -153,7 +153,7 @@ def test_long_transient_across_file_boundary_is_gated_whole(tmp_path: Path) -> N
 
 def test_cli_plan_and_clean(tmp_path: Path) -> None:
     """plan writes a bands file that clean reads (usable ranges stored); config flags not overridden (A13)."""
-    from readligo.cli import main, read_bands_file
+    from strainer.cli import main, read_bands_file
 
     raw = tmp_path / "raw"
     raw.mkdir()
@@ -177,7 +177,7 @@ def test_cli_plan_and_clean(tmp_path: Path) -> None:
 
 def test_glitch_storm_is_gated(tmp_path: Path) -> None:
     """ISSUES.md A12: glitches every 3 s through two files of a six-file run are still gated (run reference PSD)."""
-    from readligo import RunData, condition_run, detect_gates_run
+    from strainer import RunData, condition_run, detect_gates_run
 
     raw = tmp_path / "raw"
     raw.mkdir()
@@ -209,7 +209,7 @@ def test_sigterm_removes_scratch(tmp_path: Path) -> None:
     script.write_text(
         "import sys\n"
         f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\n"
-        "from readligo import BandSpec, GateParams, PipelineConfig, run_pipeline\n"
+        "from strainer import BandSpec, GateParams, PipelineConfig, run_pipeline\n"
         f"run_pipeline(PipelineConfig(data_dir={str(raw)!r}, out_dir={str(tmp_path / 'o')!r}, ifo='H1',\n"
         "    bands=[BandSpec(100.68, 0.1)], gating=GateParams(white_fhi=400.0)))\n"
     )

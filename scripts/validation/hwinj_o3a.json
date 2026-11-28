@@ -1,5 +1,5 @@
 {
- "description": "O3 LIGO CW hardware injections: GWOSC O3April1-epoch parameters (https://gwosc.org/O3/O3April1_injection_parameters/, binary orbits from https://gwosc.org/O3/o3_inj/), the H1 band used for each, and the expected and measured coherent 2F from a study of the raw strain of the 56 local O3a H1 files (November 2026, before readLIGO v2). 'gated' numbers used a diagnostic glitch gate, not readLIGO's.",
+ "description": "O3 LIGO CW hardware injections: GWOSC O3April1-epoch parameters (https://gwosc.org/O3/O3April1_injection_parameters/, binary orbits from https://gwosc.org/O3/o3_inj/), the H1 band used for each, and the expected and measured coherent 2F from a study of the raw strain of the 56 local O3a H1 files (November 2026, before strainer v2). 'gated' numbers used a diagnostic glitch gate, not strainer's.",
  "conventions": {
   "frequencies": "gravitational-wave frequency and derivatives (= 2x rotational)",
   "ref_time": "SSB reference epoch in GPS seconds (P0-P9 751680013, P10-P15 930582085, P16-P17 1230336018 = 2019-01-01T00:00:00 UTC)",

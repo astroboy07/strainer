@@ -3,7 +3,7 @@
 DQ mask, complex heterodyne at the band centre, multi-stage decimation to
 about B, and an STFT chi-square cleaner. ISSUES.md documents its problems
 (C1-C8); ``docs/cleaning_report.md`` describes the v2 pipeline that replaces
-it (:func:`readligo.run_pipeline`).
+it (:func:`strainer.run_pipeline`).
 """
 from __future__ import annotations
 

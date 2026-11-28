@@ -1,4 +1,4 @@
-"""Recover the O3 CW hardware injections from readLIGO band products (ISSUES.md V6, V7, C7).
+"""Recover the O3 CW hardware injections from strainer band products (ISSUES.md V6, V7, C7).
 
 For each injection whose band product exists in PRODUCT_DIR, computes the
 known-template coherent F-statistic (cwtools.fstat) on the product:
@@ -33,7 +33,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cwtools  # noqa: E402
 
-from readligo import read_product  # noqa: E402
+from strainer import read_product  # noqa: E402
 
 RECOVERABLE = ("P04", "P14", "P01", "P06", "P16", "P05")
 

@@ -7,7 +7,7 @@ from fractions import Fraction
 import numpy as np
 import pytest
 
-from readligo.channelize import FFTChannelizer
+from strainer.channelize import FFTChannelizer
 
 T0 = 1238319104
 FS_IN = 256  # low input rate keeps the tests fast; the method does not depend on it

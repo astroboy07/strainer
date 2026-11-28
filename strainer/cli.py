@@ -1,4 +1,4 @@
-"""Command line: ``python -m readligo plan | check | clean | export``.
+"""Command line: ``python -m strainer plan | check | clean | export``.
 
 * ``plan``: overlapping bands for an all-sky search range (``planning.plan_bands``),
   written as a bands file (``fmin band usable_lo usable_hi`` per line).
@@ -98,7 +98,7 @@ def _plan(args: argparse.Namespace) -> int:
                        doppler=args.doppler, min_efficiency=args.min_efficiency)
     out = open(args.output, "w") if args.output else sys.stdout
     try:
-        print(f"# readligo plan: {args.fmin}-{args.fmax} Hz, T = {args.tspan_days} d, fdot in "
+        print(f"# strainer plan: {args.fmin}-{args.fmax} Hz, T = {args.tspan_days} d, fdot in "
               f"[{args.fdot_min}, {args.fdot_max}] Hz/s, t_ref at {args.t_ref_frac} of T, D = {args.doppler}, "
               f"bandwidth {args.bandwidth}; {len(bands)} bands, {sum(float(b.band) for b in bands):.1f} Hz in total",
               file=out)
@@ -134,7 +134,7 @@ def _data_args(c: argparse.ArgumentParser) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="readligo", description=__doc__,
+    parser = argparse.ArgumentParser(prog="strainer", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
 

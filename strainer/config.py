@@ -94,7 +94,7 @@ class BandSpec:
     fmin: Fraction
     band: Fraction
     #: Source frequencies (Hz) whose whole detector-frame track stays inside the
-    #: flat part of the band (from :func:`readligo.planning.plan_bands`), or None.
+    #: flat part of the band (from :func:`strainer.planning.plan_bands`), or None.
     usable: tuple[float, float] | None = field(default=None, compare=False)
 
     def __init__(
@@ -184,7 +184,7 @@ def band_around(
 
 @dataclass(frozen=True)
 class ChannelizerParams:
-    """Settings of the FFT channelizer (:mod:`readligo.channelize`).
+    """Settings of the FFT channelizer (:mod:`strainer.channelize`).
 
     ``kernel_length`` L sets the guard: the response is flat to 1e-6 on
     ``[fmin + g, fmax - g]`` with ``g = 7.84 / L`` Hz (2.18 mHz for
@@ -221,7 +221,7 @@ class ChannelizerParams:
 
 @dataclass(frozen=True)
 class NoiseParams:
-    """Settings of the noise estimate (:mod:`readligo.noise`)."""
+    """Settings of the noise estimate (:mod:`strainer.noise`)."""
 
     #: Length (s) of the segments with their own noise level.
     segment: int = 1800

@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import cwtools  # noqa: E402
 
-from readligo import read_product  # noqa: E402
+from strainer import read_product  # noqa: E402
 
 #: O4 h0 per injection (arXiv:2603.14168, Table I).
 O4_H0 = {"P00": 4.01e-26, "P01": 2.79e-25, "P02": 3.20e-26, "P03": 1.30e-25, "P04": 4.90e-25, "P05": 3.99e-25,

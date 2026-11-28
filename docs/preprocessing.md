@@ -1,16 +1,16 @@
 # v1 preprocessing chain (superseded)
 
-> Source: [`readligo/preprocessing.py`](../readligo/preprocessing.py) |
+> Source: [`strainer/preprocessing.py`](../strainer/preprocessing.py) |
 > Back to [docs README](README.md)
 
 > **This is the v1 per-file chain, kept for comparison.** Its problems are listed in
 > `ISSUES.md` (C1–C8). The pipeline that replaces it is described in
-> [`cleaning_report.md`](cleaning_report.md) (`readligo.run_pipeline`,
-> `python -m readligo clean`).
+> [`cleaning_report.md`](cleaning_report.md) (`strainer.run_pipeline`,
+> `python -m strainer clean`).
 
 ## Overview
 
-`readligo.preprocessing` takes raw LIGO strain data and produces a cleaned,
+`strainer.preprocessing` takes raw LIGO strain data and produces a cleaned,
 narrowband complex time series suitable for continuous-wave (CW) searches.
 The entry point is `process_band()`, which returns four arrays and, with
 `loss_stats=True` (the default), a fifth: a dict that breaks down the masked samples.

@@ -1,4 +1,4 @@
-# readLIGO cleaning pipeline v2: how it works, what was wrong, what changed
+# strainer cleaning pipeline v2: how it works, what was wrong, what changed
 
 November 2026. H1 only: the 56 local O3a files, 5.8 days, 2.17 days of DQ-good data.
 
@@ -91,7 +91,7 @@ MFDv5 conventions, measured directly (`scratchpad/v2/mfdv5`):
    │  data, window, mask, sqrt_sx, noise_segments, spectrum, lines, gates, vetoes,
    │  stretches, runs, files, all settings, git commit and versions
    ▼
- export_rustyprune → data.npy (+ mask.npy, window.npy, band.json, readligo_meta.json)
+ export_rustyprune → data.npy (+ mask.npy, window.npy, band.json, strainer_meta.json)
 ```
 
 ### 3.1 Inventory and runs (`inventory.py`, `io.read_gwosc`)
@@ -198,8 +198,8 @@ positive-frequency band-pass of the conditioned, gated strain.
 - **`export_rustyprune`.** Writes the layout rustyprune reads:
   - `data.npy` from any `tstart` on the products' grid; rustyprune needs 1238319104.
   - `band.json`, with only keys rustyprune's `deny_unknown_fields` accepts.
-  - `mask.npy`, `window.npy` and `readligo_meta.json` for later search changes.
-  - Example: `python -m readligo export products/v2_H1/H1_100.68-100.78Hz_*.h5 --out-dir ROOT_frames --duration 345600 --tseg 86400` gives (69120,) float64 with duty 0.297.
+  - `mask.npy`, `window.npy` and `strainer_meta.json` for later search changes.
+  - Example: `python -m strainer export products/v2_H1/H1_100.68-100.78Hz_*.h5 --out-dir ROOT_frames --duration 345600 --tseg 86400` gives (69120,) float64 with duty 0.297.
 - **`sqrt_sx_mode`.** `"live"` (default) writes the true ASD of the live data. `"zero_filled"` writes √duty × ASD, a stopgap that brings unchanged searches' noise 2F back to ≈ 4. Signals still lose about a factor duty, so the real fix is the mask hook (D1).
 
 ## 4. Problems in v1 and what was done
@@ -228,7 +228,7 @@ positive-frequency band-pass of the conditioned, gated strain.
 | E4 | no tests | 47 pytest tests (channelizer, gating, noise, veto, products, export, end to end) | `pytest` passes |
 | E6 | `np.repeat(..., 4096)`; unused `bound` | duty from the 1 Hz mask; `bound` documented as ignored | – |
 | E7 | file not closed; Xspacing unused | context manager; `read_gwosc` validates Xspacing | – |
-| E8 | hard-coded OneDrive paths, string path joins | `$READLIGO_DATA_DIR` / `$READLIGO_OUT_DIR` or arguments; `Path` | – |
+| E8 | hard-coded OneDrive paths, string path joins | `$STRAINER_DATA_DIR` / `$STRAINER_OUT_DIR` or arguments; `Path` | – |
 | E9 | 90 % of time in `np.exp` + first decimation, per band | one FFT per block for all bands | 32 bands × 5.8 days in 34 s |
 | E10 | copyrighted PDF and local settings in git | untracked and ignored | – |
 | G6 | ~6e7 output files for a full search | one file per detector per band | – |
@@ -298,7 +298,7 @@ How to read the table:
 - 1 Hz products around each injection, made by the same pipeline, are cut into 89 SFTs (1800 s, duty ≥ 98 %) with `MakeSFTsFromREAL8TimeSeries`.
 - `lalpulsar_ComputeFstatistic_v2` scores them with its own running-median noise estimate.
 
-| P | ComputeFstatistic_v2 | readLIGO cwtools, same segments |
+| P | ComputeFstatistic_v2 | strainer cwtools, same segments |
 |---|---|---|
 | P04 | 68.7 | 70.1 |
 | P14 | 67.9 | 73.1 |
@@ -314,9 +314,9 @@ For the binary P16, ComputeFstatistic_v2 gives 2F ≈ 1 with every orbit-argumen
 
 ```bash
 pip install -e .            # once (also fixes V5: notebooks then import this checkout)
-python -m readligo clean --data-dir /path/to/O3a_marvin --out-dir products/v2_H1 --ifo H1 \
+python -m strainer clean --data-dir /path/to/O3a_marvin --out-dir products/v2_H1 --ifo H1 \
        --band 100.68 0.1 --band 145.4 0.1          # or --bands-file scripts/o3a_h1_bands.txt
-python -m readligo export products/v2_H1/H1_100.68-100.78Hz_*.h5 --out-dir ROOT_frames \
+python -m strainer export products/v2_H1/H1_100.68-100.78Hz_*.h5 --out-dir ROOT_frames \
        --tstart 1238319104 --duration 345600 --tseg 86400
 pytest                                              # 47 tests, ~15 s
 python scripts/validation/hwinj_recovery.py products/v2_H1
@@ -326,7 +326,7 @@ python scripts/validation/real_data_checks.py products/v2_H1 --data-dir /path/to
 From Python:
 
 ```python
-from readligo import BandSpec, PipelineConfig, run_pipeline, read_product, band_around
+from strainer import BandSpec, PipelineConfig, run_pipeline, read_product, band_around
 cfg = PipelineConfig(data_dir=..., out_dir=..., ifo="H1",
                      bands=[BandSpec(100.68, 0.1), band_around(145.4484, 145.4514, 0.1)])
 p = read_product(run_pipeline(cfg)[0])
@@ -343,7 +343,7 @@ The products of this report are in `products/v2_H1/`:
 - **Search codes** (not touched, as agreed). Each item maps to what the product already provides:
   - **D1:** AND the mask (or use the window) in `valid_mask`/`segment_window`, and define a policy for empty segments. The product provides `mask` and `window`.
   - **D2:** pyloki should check that the rate, uniform sampling and start time match its config.
-  - **D3:** rustyprune needs a real-data `prepare`, with a sidecar giving tstart, fs, f_het, IFO, mask and variance. `readligo_meta.json` has all of these.
+  - **D3:** rustyprune needs a real-data `prepare`, with a sidecar giving tstart, fs, f_het, IFO, mask and variance. `strainer_meta.json` has all of these.
   - **D4:** recalibrate thresholds on real duty and noise with off-source nulls. The `hwinj_recovery.py` background is a template for that.
   - **D5:** a variance per segment and per IFO. The product provides `noise_segments`.
 - **L1** (no data downloaded yet). The pipeline is detector-agnostic for H1 and L1. Use the same epoch for both, so their samples align, and export them together.
@@ -358,15 +358,15 @@ The products of this report are in `products/v2_H1/`:
 
 | File | Role |
 |---|---|
-| `readligo/io.py` | `read_gwosc` (validated `GwoscFile`); v1 `loaddata` |
-| `readligo/inventory.py` | `scan_directory`, `contiguous_runs` |
-| `readligo/config.py` | `BandSpec` (exact grid), `band_around`, `PipelineConfig`, `ChannelizerParams`, `NoiseParams`, `VetoParams` |
-| `readligo/conditioning.py` | `GateParams`, `RunData`, `condition_run`, `detect_gates_run`, `ConditionedStrain`, `output_window` |
-| `readligo/channelize.py` | `FFTChannelizer` |
-| `readligo/noise.py` | `estimate_noise`, `robust_scale`, `narrowband_veto`, `gwosc_antialias_gain` |
-| `readligo/products.py` | `BandProduct`, `write_product`, `read_product`, `export_rustyprune` |
-| `readligo/pipeline.py`, `cli.py` | `run_pipeline`; `python -m readligo clean|export` |
-| `readligo/preprocessing.py`, `process_run.py` | v1, kept for comparison |
+| `strainer/io.py` | `read_gwosc` (validated `GwoscFile`); v1 `loaddata` |
+| `strainer/inventory.py` | `scan_directory`, `contiguous_runs` |
+| `strainer/config.py` | `BandSpec` (exact grid), `band_around`, `PipelineConfig`, `ChannelizerParams`, `NoiseParams`, `VetoParams` |
+| `strainer/conditioning.py` | `GateParams`, `RunData`, `condition_run`, `detect_gates_run`, `ConditionedStrain`, `output_window` |
+| `strainer/channelize.py` | `FFTChannelizer` |
+| `strainer/noise.py` | `estimate_noise`, `robust_scale`, `narrowband_veto`, `gwosc_antialias_gain` |
+| `strainer/products.py` | `BandProduct`, `write_product`, `read_product`, `export_rustyprune` |
+| `strainer/pipeline.py`, `cli.py` | `run_pipeline`; `python -m strainer clean|export` |
+| `strainer/preprocessing.py`, `process_run.py` | v1, kept for comparison |
 | `tests/` | pytest suite and the synthetic GWOSC file writer |
 | `scripts/o3a_h1_bands.txt` | the band list used here |
 | `scripts/validation/` | `hwinj_recovery.py`, `cwtools.py`, `hwinj_o3a.json` (GWOSC parameters), `real_data_checks.py`, `mfdv5_equivalence.py`, `lal_fstat_crosscheck.py` |

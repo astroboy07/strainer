@@ -1,4 +1,4 @@
-"""Known-template coherent F-statistic on a readLIGO band product (validation only).
+"""Known-template coherent F-statistic on a strainer band product (validation only).
 
 For a CW with known sky position, frequency evolution and (optionally) a
 circular binary orbit, the band product holds (amplitude preserving, global

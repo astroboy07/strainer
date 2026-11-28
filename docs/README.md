@@ -1,4 +1,4 @@
-# readligo documentation
+# strainer documentation
 
 | Document | Read when |
 |---|---|

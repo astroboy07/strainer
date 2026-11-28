@@ -1,4 +1,4 @@
-# readligo
+# strainer
 
 Reads GWOSC strain files (HDF5) and cleans them into the narrowband series that the
 rustyprune and pyloki CW searches read. Detectors: H1 and L1.
@@ -24,9 +24,9 @@ For an all-sky search, plan Doppler-safe overlapping bands first (each band reco
 frequencies whose whole track stays inside it):
 
 ```bash
-python -m readligo plan  --fmin 20 --fmax 2000 --tspan-days 246.1 -o bands.txt
-python -m readligo check --data-dir /path/to/files --ifo H1 --workers 16
-python -m readligo clean --data-dir /path/to/files --out-dir products/H1 --ifo H1 \
+python -m strainer plan  --fmin 20 --fmax 2000 --tspan-days 246.1 -o bands.txt
+python -m strainer check --data-dir /path/to/files --ifo H1 --workers 16
+python -m strainer clean --data-dir /path/to/files --out-dir products/H1 --ifo H1 \
        --bands-file bands.txt --workers 16 --skip-existing
 ```
 
@@ -37,7 +37,7 @@ or give bands directly with `--band 100.68 0.1 --band 145.4 0.1`.
 - rustyprune and pyloki currently accept only B = k/10 Hz.
 
 ```python
-from readligo import BandSpec, PipelineConfig, run_pipeline, read_product
+from strainer import BandSpec, PipelineConfig, run_pipeline, read_product
 paths = run_pipeline(PipelineConfig(data_dir="...", out_dir="products/H1", ifo="H1",
                                     bands=[BandSpec(100.68, 0.1)]))
 p = read_product(paths[0])
@@ -47,14 +47,14 @@ p.data, p.window, p.mask, p.times, p.sqrt_sx
 ## Feed rustyprune
 
 ```bash
-python -m readligo export products/H1/H1_100.68-100.78Hz_*.h5 --out-dir ROOT_frames \
+python -m strainer export products/H1/H1_100.68-100.78Hz_*.h5 --out-dir ROOT_frames \
        --tstart 1238319104 --duration 345600 --tseg 86400
 ```
 
 This writes:
 - `data.npy`, which replaces `ROOT/frames/data.npy` after `rustyprune prepare`;
 - a matching `band.json`;
-- `mask.npy`, `window.npy` and `readligo_meta.json`, for later search changes.
+- `mask.npy`, `window.npy` and `strainer_meta.json`, for later search changes.
 
 ## Documentation
 

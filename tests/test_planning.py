@@ -4,8 +4,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from readligo.config import FREQ_GRID_DEN, default_guard
-from readligo.planning import DOPPLER_MAX, plan_bands, usable_range
+from strainer.config import FREQ_GRID_DEN, default_guard
+from strainer.planning import DOPPLER_MAX, plan_bands, usable_range
 
 T180 = 180 * 86400.0
 

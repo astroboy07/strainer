@@ -9,8 +9,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from readligo.config import BandSpec, PipelineConfig, band_around, to_grid
-from readligo.products import BandProduct, export_rustyprune, read_product, write_product
+from strainer.config import BandSpec, PipelineConfig, band_around, to_grid
+from strainer.products import BandProduct, export_rustyprune, read_product, write_product
 
 # Keys rustyprune's band.json accepts (AllSkySpec fields + patches, scheme, generator).
 RUSTYPRUNE_KEYS = {
@@ -97,7 +97,7 @@ def test_export_rustyprune(tmp_path: Path) -> None:
     band = json.loads((out / "band.json").read_text())
     assert set(band) <= RUSTYPRUNE_KEYS
     assert band["duration"] == 900 and band["ifos"] == ["H1", "L1"]
-    meta = json.loads((out / "readligo_meta.json").read_text())
+    meta = json.loads((out / "strainer_meta.json").read_text())
     assert meta["sqrt_sx_zero_filled"] < meta["sqrt_sx_live"]
     with pytest.raises(ValueError, match="grid"):
         export_rustyprune([h1], tmp_path / "r2", tstart=1238319104 + 1, duration=900, tseg=450,
@@ -110,7 +110,7 @@ def test_export_checks(tmp_path: Path) -> None:
     """ISSUES.md A6: span noise level, rustyprune's tstart, k/10 band, empty spans, every file guarded."""
     h1 = _product("H1", n0=0, n=400)
     out = export_rustyprune([h1], tmp_path / "a", tstart=1238319104, duration=900, tseg=450)
-    meta = json.loads((out / "readligo_meta.json").read_text())
+    meta = json.loads((out / "strainer_meta.json").read_text())
     assert abs(meta["sqrt_sx_live"] / np.sqrt(5e-46) - 1) < 1e-12  # both segments, equal weight
     with pytest.raises(ValueError, match="rustyprune reads"):
         export_rustyprune([h1], tmp_path / "b", tstart=1238319104 + 450, duration=900, tseg=450)

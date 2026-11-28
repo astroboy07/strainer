@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from readligo.products import read_product  # noqa: E402
+from strainer.products import read_product  # noqa: E402
 
 
 def main() -> None:

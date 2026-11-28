@@ -284,7 +284,7 @@ def export_rustyprune(
       with only keys rustyprune accepts (``duration``, ``tseg``, ``fmin``,
       ``band``, ``sqrt_sx``, ``ifos``, ``f_inj``, ``n_runs``, ``generator``).
       Add ``patches``, ``scheme`` etc. as needed before ``prepare``.
-    * ``readligo_meta.json``: everything else (epoch, conventions, per-detector
+    * ``strainer_meta.json``: everything else (epoch, conventions, per-detector
       noise and duty factor, both sqrt_sx choices, the usable source band,
       source products).
 
@@ -302,7 +302,7 @@ def export_rustyprune(
     allow_any_tstart
         rustyprune reads ``data.npy`` as starting at 1238319104 whatever the
         export says, so any other *tstart* raises unless this is True (for
-        search code that takes the start time from ``readligo_meta.json``).
+        search code that takes the start time from ``strainer_meta.json``).
 
     Raises
     ------
@@ -327,7 +327,7 @@ def export_rustyprune(
         raise ValueError(
             f"tstart {tstart} != {RUSTYPRUNE_TSTART}: rustyprune reads data.npy as starting at "
             f"{RUSTYPRUNE_TSTART} whatever is exported; pass allow_any_tstart=True only for search code "
-            "that reads the start time from readligo_meta.json"
+            "that reads the start time from strainer_meta.json"
         )
     ref = products[0]
     for p in products[1:]:
@@ -355,7 +355,7 @@ def export_rustyprune(
     k0 = int(round(k0))
 
     out_dir = Path(out_dir)
-    names = ("data.npy", "mask.npy", "window.npy", "band.json", "readligo_meta.json")
+    names = ("data.npy", "mask.npy", "window.npy", "band.json", "strainer_meta.json")
     if not overwrite:
         existing = [q for q in names if (out_dir / q).exists()]
         if existing:
@@ -429,7 +429,7 @@ def export_rustyprune(
                 "duty_factor_exported": float(duty[i]),
                 "source_product_gps_start": p.gps_start,
                 "source_product_n_samples": int(p.data.size),
-                "source_git_commit": str(p.attrs.get("readligo_git_commit", "unknown")),
+                "source_git_commit": str(p.attrs.get("strainer_git_commit", "unknown")),
             }
             for i, p in enumerate(products)
         },
@@ -441,5 +441,5 @@ def export_rustyprune(
             "Only source frequencies in usable_source_band keep the whole Doppler track inside the band."
         ),
     }
-    (out_dir / "readligo_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    (out_dir / "strainer_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     return out_dir

@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from scipy import signal
 
-from readligo.conditioning import (
+from strainer.conditioning import (
     Gate,
     GateParams,
     design_highpass,

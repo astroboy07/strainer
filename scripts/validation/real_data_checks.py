@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from readligo import (
+from strainer import (
     ConditionedStrain,
     FFTChannelizer,
     GateParams,

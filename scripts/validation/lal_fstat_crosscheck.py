@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cwtools  # noqa: E402
 from hwinj_recovery import RECOVERABLE  # noqa: E402
 
-from readligo import read_product  # noqa: E402
+from strainer import read_product  # noqa: E402
 
 TSFT = 1800
 
@@ -50,7 +50,7 @@ def make_sfts(p, out: Path) -> tuple[Path, np.ndarray]:
         raise ValueError("no fully good SFT segment")
     a = full[0] * per - p.n0
     b = (full[-1] + 1) * per - p.n0
-    ts = lal.CreateREAL8TimeSeries(f"{p.ifo}:READLIGO", lal.LIGOTimeGPS(int(p.epoch) + full[0] * TSFT),
+    ts = lal.CreateREAL8TimeSeries(f"{p.ifo}:STRAINER", lal.LIGOTimeGPS(int(p.epoch) + full[0] * TSFT),
                                    p.fmin, 1.0 / fs, lal.StrainUnit, b - a)
     ts.data.data = np.ascontiguousarray(p.data[a:b])
     stamps = lalpulsar.CreateTimestampVector(len(full))
@@ -61,8 +61,8 @@ def make_sfts(p, out: Path) -> tuple[Path, np.ndarray]:
     for s in sfts.data:
         s.name = p.ifo  # SFT files need the bare detector prefix
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"{p.ifo[0]}-{len(full)}_{p.ifo}_{TSFT}SFT_readligo-{int(p.epoch) + full[0] * TSFT}-{(full[-1] - full[0] + 1) * TSFT}.sft"
-    lalpulsar.WriteSFTVector2NamedFile(sfts, str(path), "rectangular", 0, "readligo v2 product")
+    path = out / f"{p.ifo[0]}-{len(full)}_{p.ifo}_{TSFT}SFT_strainer-{int(p.epoch) + full[0] * TSFT}-{(full[-1] - full[0] + 1) * TSFT}.sft"
+    lalpulsar.WriteSFTVector2NamedFile(sfts, str(path), "rectangular", 0, "strainer v2 product")
     return path, np.array(full)
 
 
@@ -137,7 +137,7 @@ def main() -> int:
         g = inj.get("gwosc4k_amplitude_gain") or 1.0
         ours = cwtools.fstat(q, inj, edat, [0.0], gain=g if g < 0.5 else 1.0)
         rows.append({"name": name, "n_sfts": int(full.size), "twoF_lal_cfsv2": lal2f,
-                     "twoF_readligo_cwtools": float(ours.twoF[0]), "expected_2F": ours.expected_2F})
+                     "twoF_strainer_cwtools": float(ours.twoF[0]), "expected_2F": ours.expected_2F})
         print(f"{name}: {full.size} full SFTs | ComputeFstatistic_v2 2F = {lal2f:6.1f} | cwtools 2F = "
               f"{ours.twoF[0]:6.1f} (expected {ours.expected_2F:5.1f})", flush=True)
     if args.json:

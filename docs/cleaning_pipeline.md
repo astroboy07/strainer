@@ -1,4 +1,4 @@
-# How the readLIGO cleaning pipeline works
+# How the strainer cleaning pipeline works
 
 This is the reference for the cleaning that feeds the fully coherent all-sky
 CW searches (rustyprune, pyloki) over 20–2000 Hz. It describes the pipeline
@@ -105,7 +105,7 @@ meet exactly; `--bandwidth auto` picks, at each frequency, the narrowest
 rustyprune width (k/10 Hz) that keeps at least half of the band usable:
 
 ```bash
-python -m readligo plan --fmin 20 --fmax 2000 --tspan-days 246.1 \
+python -m strainer plan --fmin 20 --fmax 2000 --tspan-days 246.1 \
        --fdot-min -1e-9 --fdot-max 0 -o bands.txt       # fmin band usable_lo usable_hi
 ```
 
@@ -124,7 +124,7 @@ of band in total):
 | 2000 | 0.9 | 0.50 | 0.10 | 0.55 |
 
 A fixed B = 0.1 Hz fails above 351 Hz. The usable range goes into the product
-(`usable_source_band`) and the export (`readligo_meta.json`). **The search
+(`usable_source_band`) and the export (`strainer_meta.json`). **The search
 must restrict its frequency range to it**; rustyprune today searches the
 whole band.
 
@@ -147,7 +147,7 @@ whole band.
 Every DQ-good second must be finite and not constant (a dead or zero-filled
 channel). By default such seconds raise before any processing, naming GPS
 times; `bad_strain="drop"` treats them as DQ-bad and counts them in the
-products. `python -m readligo check` runs only this step.
+products. `python -m strainer check` runs only this step.
 
 ### 4.3 Conditioning (`condition_run`)
 - **Stretches:** runs of good seconds; shorter than 16 s are dropped.
@@ -182,7 +182,7 @@ products. `python -m readligo check` runs only this step.
 
 ### 4.5 Scratch data
 The conditioned strain is written to a private scratch folder
-(`work_dir/readligo-<ifo>-XXXX`, default `out_dir/_work`), never shared with
+(`work_dir/strainer-<ifo>-XXXX`, default `out_dir/_work`), never shared with
 another job, deleted at the end, also when the job fails or is stopped with
 SIGTERM (only SIGKILL or a crash of the machine leaves it; then delete it by
 hand when no job runs). Gates are applied when the channelizer
@@ -281,7 +281,7 @@ touches it.
   `n_lines`, the GWOSC anti-alias gain at the band edges.
 - `export_rustyprune(products, out, tstart, duration, tseg)` writes
   `data.npy` (`<f8`, one row per detector), `band.json` (only keys rustyprune
-  accepts), `mask.npy`, `window.npy`, `readligo_meta.json`. It refuses:
+  accepts), `mask.npy`, `window.npy`, `strainer_meta.json`. It refuses:
   a `tstart` other than 1238319104 (rustyprune ignores it), a band that is not
   k/10 Hz, a span without live data or noise estimate, any existing output
   file. `sqrt_sx` is computed over the exported span from the per-segment noise.
@@ -290,11 +290,11 @@ touches it.
 
 ```bash
 pip install -e .                                   # or PYTHONPATH=<repo>
-python -m readligo plan  --fmin 20 --fmax 2000 --tspan-days 246.1 -o bands.txt   # whole run (O4a)
-python -m readligo check --data-dir DATA --ifo H1 --workers 32
-python -m readligo clean --data-dir DATA --out-dir OUT --ifo H1 --bands-file bands.txt \
+python -m strainer plan  --fmin 20 --fmax 2000 --tspan-days 246.1 -o bands.txt   # whole run (O4a)
+python -m strainer check --data-dir DATA --ifo H1 --workers 32
+python -m strainer clean --data-dir DATA --out-dir OUT --ifo H1 --bands-file bands.txt \
        --workers 64 --work-dtype float32 --chunk-gb 16 --skip-existing
-python -m readligo export OUT/H1_100.68-100.78Hz_*.h5 --out-dir ROOT_frames \
+python -m strainer export OUT/H1_100.68-100.78Hz_*.h5 --out-dir ROOT_frames \
        --tstart 1238319104 --duration 345600 --tseg 86400
 ```
 
@@ -309,9 +309,9 @@ python -m readligo export OUT/H1_100.68-100.78Hz_*.h5 --out-dir ROOT_frames \
   `if __name__ == "__main__":` (spawned workers re-import the script).
 - The same `epoch` for H1 and L1 makes their products align sample for sample.
 
-On marvin (192 cores, 755 GB): code in `/SMALLDATA/saifa/readligo/code`,
-Python in `/SMALLDATA/saifa/readligo/env`, runs in
-`/SMALLDATA/saifa/readligo/runs`. See §6.4 for the full-scale timing.
+On marvin (192 cores, 755 GB): code in `/SMALLDATA/saifa/strainer/code`,
+Python in `/SMALLDATA/saifa/strainer/env`, runs in
+`/SMALLDATA/saifa/strainer/runs`. See §6.4 for the full-scale timing.
 
 ## 6. Validation
 
@@ -352,7 +352,7 @@ All 3,901 O4a H1 files (246-day span, 160.6 DQ-good days), 379 bands: planned
 bands in nine windows (20–22, 24–31, 59–61, 99–101, 299–301, 505–515,
 995–1005, 1495–1505, 1990–2000 Hz; B from 0.1 to 1 Hz) plus bands holding
 six hardware injections. 64 workers, float32 scratch, one chunk.
-Run script and logs: `/SMALLDATA/saifa/readligo/runs/o4a_final.*`; products
+Run script and logs: `/SMALLDATA/saifa/strainer/runs/o4a_final.*`; products
 in `o4a_final/` (20 GB).
 
 | Step | Result |

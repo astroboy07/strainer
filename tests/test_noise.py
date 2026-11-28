@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from readligo.config import NoiseParams, VetoParams
-from readligo.noise import estimate_noise, gwosc_antialias_gain, narrowband_veto, robust_scale
+from strainer.config import NoiseParams, VetoParams
+from strainer.noise import estimate_noise, gwosc_antialias_gain, narrowband_veto, robust_scale
 
 B, FS = 0.1, 0.2
 N = int(20 * 1800 * FS)
@@ -49,8 +49,8 @@ def test_gwosc_antialias_gain() -> None:
 
 def test_excess_power_veto() -> None:
     """ISSUES.md A9: a 2-minute episode of 3x variance is removed; Gaussian noise loses nothing."""
-    from readligo.config import VetoParams
-    from readligo.noise import excess_power_veto
+    from strainer.config import VetoParams
+    from strainer.noise import excess_power_veto
 
     fs = 2.0
     rng = np.random.default_rng(4)
@@ -70,7 +70,7 @@ def test_excess_power_veto() -> None:
 
 def test_inband_shape_fit() -> None:
     """ISSUES.md A8: the shape of a tilted PSD is found through lines; a flat one gives None."""
-    from readligo.noise import inband_shape
+    from strainer.noise import inband_shape
 
     rng = np.random.default_rng(8)
     n_avg = 2000
@@ -87,8 +87,8 @@ def test_inband_shape_fit() -> None:
 
 def test_veto_band_iterates_through_a_long_burst() -> None:
     """A burst filling most of a segment inflates its variance; repeated passes still remove its wings."""
-    from readligo.config import VetoParams
-    from readligo.noise import veto_band
+    from strainer.config import VetoParams
+    from strainer.noise import veto_band
 
     fs = 1.0
     rng = np.random.default_rng(3)
@@ -107,7 +107,7 @@ def test_veto_band_iterates_through_a_long_burst() -> None:
 
 def test_inband_shape_skips_line_skirts() -> None:
     """A band centred on a strong Lorentzian line is not flattened (its edges would be amplified)."""
-    from readligo.noise import inband_shape
+    from strainer.noise import inband_shape
 
     rng = np.random.default_rng(9)
     n_avg = 20000

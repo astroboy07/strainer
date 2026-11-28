@@ -1,8 +1,8 @@
-"""readligo: GWOSC strain I/O and the cleaning pipeline that feeds the CW searches.
+"""strainer: GWOSC strain I/O and the cleaning pipeline that feeds the CW searches.
 
 v2 pipeline (``docs/cleaning_report.md``)::
 
-    from readligo import BandSpec, PipelineConfig, run_pipeline, read_product
+    from strainer import BandSpec, PipelineConfig, run_pipeline, read_product
     paths = run_pipeline(PipelineConfig(data_dir=..., out_dir=..., ifo="H1",
                                         bands=[BandSpec(100.68, 0.1)]))
     product = read_product(paths[0])
@@ -16,9 +16,9 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-from readligo.channelize import FFTChannelizer
-from readligo.conditioning import ConditionedStrain, Gate, GateParams, RunData, condition_run, detect_gates_run
-from readligo.config import (
+from strainer.channelize import FFTChannelizer
+from strainer.conditioning import ConditionedStrain, Gate, GateParams, RunData, condition_run, detect_gates_run
+from strainer.config import (
     DEFAULT_EPOCH,
     BandSpec,
     ChannelizerParams,
@@ -28,32 +28,32 @@ from readligo.config import (
     band_around,
     to_grid,
 )
-from readligo.inventory import DETECTORS, RawFile, contiguous_runs, scan_directory
-from readligo.io import GwoscFile, loaddata, read_gwosc, read_hdf5, read_meta
-from readligo.noise import NoiseEstimate, estimate_noise, gwosc_antialias_gain, narrowband_veto
-from readligo.pipeline import run_pipeline
-from readligo.products import BandProduct, export_rustyprune, product_path, read_product, write_product
-from readligo.provenance import provenance_attrs
+from strainer.inventory import DETECTORS, RawFile, contiguous_runs, scan_directory
+from strainer.io import GwoscFile, loaddata, read_gwosc, read_hdf5, read_meta
+from strainer.noise import NoiseEstimate, estimate_noise, gwosc_antialias_gain, narrowband_veto
+from strainer.pipeline import run_pipeline
+from strainer.products import BandProduct, export_rustyprune, product_path, read_product, write_product
+from strainer.provenance import provenance_attrs
 
 # v1 names, imported on first use (process_run needs `rich`, preprocessing `matplotlib`).
 _LEGACY = {
-    "apply_dq_mask": "readligo.preprocessing",
-    "clean_narrowband": "readligo.preprocessing",
-    "data_loss_stats": "readligo.preprocessing",
-    "heterodyne_downsample": "readligo.preprocessing",
-    "plot_cleaning": "readligo.preprocessing",
-    "process_band": "readligo.preprocessing",
-    "processing_attrs": "readligo.preprocessing",
-    "process_ligo_files": "readligo.process_run",
-    "save_hdf5_file": "readligo.process_run",
-    "source_attrs": "readligo.process_run",
+    "apply_dq_mask": "strainer.preprocessing",
+    "clean_narrowband": "strainer.preprocessing",
+    "data_loss_stats": "strainer.preprocessing",
+    "heterodyne_downsample": "strainer.preprocessing",
+    "plot_cleaning": "strainer.preprocessing",
+    "process_band": "strainer.preprocessing",
+    "processing_attrs": "strainer.preprocessing",
+    "process_ligo_files": "strainer.process_run",
+    "save_hdf5_file": "strainer.process_run",
+    "source_attrs": "strainer.process_run",
 }
 
 
 def __getattr__(name: str) -> Any:
     if name in _LEGACY:
         return getattr(importlib.import_module(_LEGACY[name]), name)
-    raise AttributeError(f"module 'readligo' has no attribute {name!r}")
+    raise AttributeError(f"module 'strainer' has no attribute {name!r}")
 
 
 __all__ = [

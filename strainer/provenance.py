@@ -26,12 +26,12 @@ def _git(*args: str) -> str | None:
 
 
 def provenance_attrs() -> dict[str, str | bool]:
-    """Git commit (and whether ``readligo/`` had uncommitted changes), versions, time."""
+    """Git commit (and whether ``strainer/`` had uncommitted changes), versions, time."""
     commit = _git("rev-parse", "HEAD")
     status = _git("status", "--porcelain", "--", ".")
     return {
-        "readligo_git_commit": commit or "unknown",
-        "readligo_git_dirty": bool(status) if status is not None else True,
+        "strainer_git_commit": commit or "unknown",
+        "strainer_git_dirty": bool(status) if status is not None else True,
         "python_version": sys.version.split()[0],
         "numpy_version": np.__version__,
         "scipy_version": scipy.__version__,
