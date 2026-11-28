@@ -64,7 +64,7 @@ This writes:
 - [`docs/cleaning_pipeline.md`](docs/cleaning_pipeline.md): how the cleaning works, how to run it (laptop and marvin), its validation (O3a and full-scale O4a, hardware injections), and what the search must still do.
 - [`docs/cleaning_report.md`](docs/cleaning_report.md): the v1 → v2 redesign and its first validation.
 - [`docs/README.md`](docs/README.md): documentation hub.
-- [`ISSUES.md`](ISSUES.md): issue tracker.
+- Labels such as R1 or A17 in the code and the docs are entries of the project's issue list (`ISSUES.md`), which is kept as a local working file and is not in this repository.
 
 ## Tests
 

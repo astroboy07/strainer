@@ -6,7 +6,6 @@
 | [`cleaning_report.md`](cleaning_report.md) | The v1 → v2 redesign: what was wrong in v1, the first v2 validation (2026-11-15) |
 | [`pipeline_architecture.md`](pipeline_architecture.md) | Changing how the stages connect, or the product format |
 | [`preprocessing.md`](preprocessing.md) | Only for the v1 chain (`process_band`), kept for comparison |
-| [`../ISSUES.md`](../ISSUES.md) | Status of every known issue |
 
 ## The chain in one picture
 

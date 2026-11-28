@@ -27,5 +27,12 @@ _work/
 docs/gatestrain.pdf
 .claude/settings.local.json
 
-# Local working notes, kept off GitHub
+# Local working files, kept off GitHub
 docs/project_context.md
+CLAUDE.md
+ISSUES.md
+# outdated v1 notebooks; new ones will be added under other names
+notebooks/data_preprocessing.ipynb
+notebooks/gating.ipynb
+notebooks/injection_recovery.ipynb
+notebooks/injection_recovery_real_data.ipynb
