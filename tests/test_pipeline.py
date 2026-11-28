@@ -197,6 +197,38 @@ def test_gates_do_not_spread_a_strong_line(tmp_path: Path) -> None:
     assert np.array_equal(on.window, off.window) and np.array_equal(on.mask, off.mask)
 
 
+def test_loud_segment_is_dropped(tmp_path: Path) -> None:
+    """ISSUES.md R9: half an hour of in-band noise 400 times the floor would set the band's sqrt_sx."""
+    from strainer.config import VetoParams
+
+    def loud(t: np.ndarray) -> np.ndarray:
+        out = np.zeros(t.size)
+        if t[0] == EPOCH:  # band-limited noise in [EPOCH + 1800, EPOCH + 3600): one noise segment
+            fs = round(1 / (t[1] - t[0]))
+            X = np.fft.rfft(np.random.default_rng(3).normal(size=t.size))
+            f = np.fft.rfftfreq(t.size, 1 / fs)
+            X[(f < 100.5) | (f > 100.95)] = 0
+            y = np.fft.irfft(X, t.size)
+            out = y * (20 * 1e-23 * np.sqrt(0.45) / y.std())  # ASD 20 times the floor of 1e-23
+            out[(t < EPOCH + 1800) | (t >= EPOCH + 3600)] = 0
+        return out
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    make_dataset(raw, gps_start=EPOCH - 4096, n_files=3, signal=loud)
+    cfg = dict(data_dir=raw, ifo="H1", bands=[BandSpec(100.68, 0.1)], gating=P)
+    on = read_product(run_pipeline(PipelineConfig(out_dir=tmp_path / "on", **cfg))[0])
+    sv = on.tables["segment_vetoes"]
+    assert on.attrs["n_segment_vetoes"] == 1 and on.attrs["segment_vetoed_seconds"] == 1800.0
+    assert sv["gps_start"][0] == EPOCH + 1800 and sv["ratio"][0] > 100
+    seg = (on.times >= EPOCH + 1800) & (on.times < EPOCH + 3600)
+    assert not on.data[seg].any() and not on.window[seg].any() and not on.mask[seg].any()
+    assert abs(on.sqrt_sx / 1e-23 - 1) < 0.12  # five segments of a 0.1 Hz band: 3.4 % scatter
+    off = read_product(run_pipeline(PipelineConfig(out_dir=tmp_path / "off", veto=VetoParams(segment_ratio=None),
+                                                   **cfg))[0])
+    assert off.attrs["n_segment_vetoes"] == 0 and off.sqrt_sx > 5e-23 and off.data[seg].any()
+
+
 def test_cli_plan_and_clean(tmp_path: Path) -> None:
     """plan writes a bands file that clean reads (usable ranges stored); config flags not overridden (A13)."""
     from strainer.cli import main, read_bands_file

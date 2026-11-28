@@ -288,6 +288,14 @@ class VetoParams:
     #: light at 20-60 Hz) that no single sample shows. Empty: off.
     excess_scales: tuple[float, ...] = (10.0, 30.0, 100.0, 300.0)
     excess_false_alarm: float = 1e-3
+    #: Segment veto (ISSUES.md R9): a noise segment (1800 s) whose Sx is more
+    #: than this many times the band's median segment Sx is dropped whole. In a
+    #: band with a strong line a few such segments (a line ringing up at the
+    #: start of a lock, a line switched on for a test) otherwise carry most of
+    #: the band's noise power. Partly filled segments are tested too. 100
+    #: never touches ordinary data: noise that varies 3-8 times between
+    #: segments (below 40 Hz) stays. None: off.
+    segment_ratio: float | None = 100.0
 
     def __post_init__(self) -> None:
         if not (0 < self.extent <= self.seed) or self.pad < 0 or int(self.pad) != self.pad:
@@ -295,6 +303,8 @@ class VetoParams:
         object.__setattr__(self, "excess_scales", tuple(float(t) for t in self.excess_scales))
         if any(t <= 0 for t in self.excess_scales) or not (0 < self.excess_false_alarm < 1):
             raise ValueError("VetoParams: excess_scales must be positive and excess_false_alarm in (0, 1)")
+        if self.segment_ratio is not None and self.segment_ratio <= 1:
+            raise ValueError("VetoParams: segment_ratio must be above 1 (or None)")
 
 
 #: Injection bits that are never allowed in ``dq_flags``: CW injections are on

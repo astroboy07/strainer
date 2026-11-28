@@ -27,7 +27,8 @@ Steps (``docs/cleaning_pipeline.md`` explains each and why):
 7. **Vetoes, noise and lines** per band: a narrowband outlier veto and an
    excess-power veto for what the broadband gate cannot see, repeated until
    nothing new is found (:func:`noise.veto_band`), then the noise per segment
-   and the lines (:func:`noise.estimate_noise`).
+   and the lines (:func:`noise.estimate_noise`). Segments far above the
+   band's median noise are dropped whole (:func:`noise.segment_veto`).
 8. **Write** one HDF5 product per band (:mod:`products`).
 
 Steps 2-4 run in parallel over files and runs, step 5 over blocks and steps
@@ -88,6 +89,7 @@ from .noise import (
     gwosc_antialias_gain,
     inband_shape,
     mean_psd,
+    segment_veto,
     veto_band,
 )
 from .planning import DOPPLER_MAX
@@ -312,6 +314,13 @@ def _task_finalize(i: int, B: Fraction, row: int, data_path: str) -> dict[str, A
     v_a, v_b, v_peak = nv["start"], nv["stop"], nv["peak"]
     x_a, x_b, x_mean = xv["start"], xv["stop"], xv["peak"]
     noise = estimate_noise(data, window, mask, **kw)
+    # segments far above the band's median noise are dropped whole (ISSUES.md R9)
+    s_veto = {"gps_start": np.zeros(0), "duration": np.zeros(0), "ratio": np.zeros(0)}
+    if cfg.veto.enabled and cfg.veto.segment_ratio is not None:
+        s_veto = segment_veto(data, window, mask, noise, epoch=cfg.epoch, n0=n0, fs=float(fs),
+                              ratio=cfg.veto.segment_ratio, params=cfg.noise)
+        if s_veto["gps_start"].size:
+            noise = estimate_noise(data, window, mask, **kw)
     # leakage diagnostics: mean z = x^2/s^2 of fully good samples next to gates and stretch edges
     times = cfg.epoch + (n0 + np.arange(data.size)) / float(fs)
     z = data**2 / scale
@@ -349,6 +358,8 @@ def _task_finalize(i: int, B: Fraction, row: int, data_path: str) -> dict[str, A
         "n_excess_vetoes": int(x_a.size),
         "excess_vetoed_seconds": float(np.sum(x_b - x_a) / fs),
         "veto_passes": passes,
+        "n_segment_vetoes": int(s_veto["gps_start"].size),
+        "segment_vetoed_seconds": float(np.sum(s_veto["duration"])),
         "near_gate_mean_z": float(z[near_g].mean()) if near_g.any() else float("nan"),
         "near_edge_mean_z": float(z[near_e].mean()) if near_e.any() else float("nan"),
         "far_mean_z": float(z[far].mean()) if far.any() else float("nan"),
@@ -383,6 +394,7 @@ def _task_finalize(i: int, B: Fraction, row: int, data_path: str) -> dict[str, A
                 "gps_end": cfg.epoch + (n0 + x_b) / float(fs),
                 "mean_z": x_mean,
             },
+            "segment_vetoes": s_veto,
         },
         attrs=attrs,
     )

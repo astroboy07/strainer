@@ -135,6 +135,56 @@ def test_excess_power_veto_partly_live_window() -> None:
     assert run(1.2 * thr[15]) == 1
 
 
+def test_segment_veto_drops_only_segments_far_above_the_median() -> None:
+    """ISSUES.md R9: two segments with 400 times the noise power go; one with 30 times stays."""
+    from strainer.noise import segment_veto
+
+    fs, seg = 0.2, 360
+    rng = np.random.default_rng(12)
+    x = rng.normal(0, np.sqrt(B), 60 * seg)  # Sx = 1
+    for m, amp in ((7, 20.0), (31, 20.0), (44, np.sqrt(30.0))):
+        x[m * seg : (m + 1) * seg] *= amp
+    w = np.ones(x.size, dtype=np.float32)
+    mask = w == 1
+    kw = dict(fmin=100.0, band=B, epoch=0, n0=0, guard=0.0022, params=NoiseParams())
+    est = estimate_noise(x, w, mask, **kw)
+    assert est.sqrt_sx**2 > 10  # (58 + 2 * 400 + 30) / 60 = 14.8
+    quiet = est.segments["sx"].copy()
+    out = segment_veto(x, w, mask, est, epoch=0, n0=0, fs=fs, ratio=100.0, params=NoiseParams())
+    assert np.array_equal(out["gps_start"], [7 * 1800.0, 31 * 1800.0]) and np.all(out["ratio"] > 300)
+    for m in (7, 31):
+        s = slice(m * seg, (m + 1) * seg)
+        assert not x[s].any() and not w[s].any() and not mask[s].any()
+    assert x[44 * seg : 45 * seg].any() and mask[44 * seg : 45 * seg].all()
+    est2 = estimate_noise(x, w, mask, **kw)
+    assert est2.n_segments_used == 58 and abs(est2.sqrt_sx**2 / (1 + 29 / 58) - 1) < 0.05
+    assert np.array_equal(est2.segments["sx"][[0, 44]], quiet[[0, 44]])  # the other segments are untouched
+    # nothing to drop: nothing changes
+    y = rng.normal(0, np.sqrt(B), 60 * seg)
+    w2 = np.ones(y.size, dtype=np.float32)
+    again = segment_veto(y, w2, w2 == 1, estimate_noise(y, w2, w2 == 1, **kw), epoch=0, n0=0, fs=fs, ratio=100.0,
+                         params=NoiseParams())
+    assert again["gps_start"].size == 0 and w2.all()
+    # segments with less than half their data have no Sx and are not in sqrt_sx, but are tested all the same:
+    # a loud one (the start of a lock) goes, a quiet one stays
+    z = rng.normal(0, np.sqrt(B), 60 * seg)
+    w3 = np.ones(z.size, dtype=np.float32)
+    for m, amp in ((12, 20.0), (40, 1.0)):
+        z[m * seg : (m + 1) * seg] *= amp
+        w3[m * seg : m * seg + 250] = 0.0  # 110 of 360 samples left
+        z[m * seg : m * seg + 250] = 0.0
+    # a segment with a single edge sample, and data inside a gate (window 0, the line fill): cannot be measured
+    w3[50 * seg + 1 : 51 * seg] = 0.0
+    w3[50 * seg] = 0.02
+    z[50 * seg + 20 : 51 * seg] = 0.0
+    m3 = w3 == 1
+    est3 = estimate_noise(z, w3, m3, **kw)
+    assert np.isnan(est3.segments["sx"][[12, 40]]).all() and abs(est3.sqrt_sx**2 - 1) < 0.05
+    part = segment_veto(z, w3, m3, est3, epoch=0, n0=0, fs=fs, ratio=100.0, params=NoiseParams())
+    assert np.array_equal(part["gps_start"], [12 * 1800.0]) and part["ratio"][0] > 200
+    assert not z[12 * seg : 13 * seg].any() and z[40 * seg + 250 : 41 * seg].any() and z[50 * seg : 51 * seg].any()
+
+
 def test_inband_shape_fit() -> None:
     """ISSUES.md A8: the shape of a tilted PSD is found through lines; a flat one gives None."""
     from strainer.noise import inband_shape

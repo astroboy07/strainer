@@ -22,7 +22,9 @@ are normalised by their window.
 The product's ``sqrt_sx`` is the live-time average ``sqrt(<Sx>)``: with one
 variance for all data (the searches today), the noise 2F has mean 4 exactly
 when the variance is the average one. The harmonic mean (the effective noise
-of a noise-weighted search) and the per-segment values are stored too.
+of a noise-weighted search) and the per-segment values are stored too. A
+segment far above the band's median (100 times by default) is dropped whole
+before that average (:func:`segment_veto`, ISSUES.md R9).
 """
 from __future__ import annotations
 
@@ -46,8 +48,13 @@ __all__ = [
     "mean_psd",
     "narrowband_veto",
     "robust_scale",
+    "segment_veto",
     "veto_band",
 ]
+
+
+#: A partly filled noise segment needs at least this fraction of its data for the segment veto to measure it.
+PARTIAL_MIN_LIVE = 0.05
 
 
 @dataclass
@@ -612,3 +619,78 @@ def veto_band(
                 "peak": np.array([o[2] for o in out], np.float64)}
 
     return merged(acc["narrow"]), merged(acc["excess"]), scale, passes
+
+
+def segment_veto(
+    data: npt.NDArray[np.float64],
+    window: npt.NDArray[np.floating],
+    mask: npt.NDArray[np.bool_],
+    noise: NoiseEstimate,
+    *,
+    epoch: float,
+    n0: int,
+    fs: float,
+    ratio: float,
+    params: NoiseParams,
+) -> dict[str, npt.NDArray[np.float64]]:
+    """Drop the noise segments whose Sx exceeds *ratio* times the band's median (in place; ISSUES.md R9).
+
+    In a band with a strong line, a few segments in which the line rings up or
+    is switched carry most of the band's noise power: on O4a H1, 14 of 7682
+    segments made the band of the 102.13 Hz calibration line 16 times noisier
+    in the mean. A search that adds all segments with equal weight gains from
+    dropping any segment above about twice the mean, so a large *ratio* only
+    removes what is far beyond help.
+
+    Segments with less than ``NoiseParams.min_duty`` of data have no Sx in
+    *noise* and do not enter ``sqrt_sx``, but the search sees them, and they
+    are the starts and ends of locks, where violin modes ring most. Their
+    noise is measured on the piece itself: Kaiser taper over its live span,
+    the band's line-free bins with the lines widened by the piece's coarser
+    resolution. A piece with less than :data:`PARTIAL_MIN_LIVE` of a segment,
+    or with too little line-free band left, cannot be measured and stays.
+
+    Returns
+    -------
+    ``{"gps_start", "duration", "ratio"}`` of the dropped segments; estimate
+    the noise again if there are any.
+    """
+    seg = noise.segments
+    sx = np.array(seg["sx"], dtype=np.float64)
+    ok = np.isfinite(sx)
+    out = {"gps_start": np.zeros(0), "duration": np.zeros(0), "ratio": np.zeros(0)}
+    if not ok.any():
+        return out
+    med = float(np.median(sx[ok]))
+    seg_n = int(round(params.segment * fs))
+    a0 = int(round((seg["gps_start"][0] - epoch) * fs)) - n0
+    flat = np.asarray(noise.spectrum["flat"], dtype=bool)
+    excluded = np.asarray(noise.spectrum["excluded"], dtype=bool)
+    halfwidth = int(np.ceil(np.sqrt(1.0 + (params.taper_beta / np.pi) ** 2)))  # main-lobe half-width, bins
+    edges = np.flatnonzero(flat)
+    for m in np.flatnonzero(~ok & (seg["live"] >= PARTIAL_MIN_LIVE)):
+        a = a0 + m * seg_n
+        w = np.asarray(window[a : a + seg_n], dtype=np.float64)
+        lv = np.flatnonzero(w > 0)
+        i0, i1 = int(lv[0]), int(lv[-1]) + 1
+        if i1 - i0 < 8:
+            continue
+        grow = int(np.ceil(halfwidth * seg_n / (i1 - i0)))  # the piece resolves seg_n / (i1 - i0) bins
+        keep = flat & ~ndimage.binary_dilation(excluded, structure=np.ones(2 * grow + 1, dtype=bool))
+        keep[: edges[0] + grow] = False
+        keep[max(edges[-1] - grow + 1, 0) :] = False
+        if keep.sum() < max(8, 0.1 * flat.sum()):
+            continue
+        taper = signal.windows.kaiser(i1 - i0, params.taper_beta, sym=False)
+        P = 2.0 * np.abs(np.fft.rfft(data[a + i0 : a + i1] * taper, seg_n)) ** 2 / (fs * np.sum(w[i0:i1] ** 2 * taper**2))
+        sx[m] = float(P[keep].mean())
+    loud = np.flatnonzero(np.isfinite(sx) & (sx > ratio * med))
+    for m in loud:
+        a = a0 + m * seg_n
+        data[a : a + seg_n] = 0.0
+        window[a : a + seg_n] = 0.0
+        mask[a : a + seg_n] = False
+    if loud.size:
+        out = {"gps_start": seg["gps_start"][loud].astype(np.float64), "duration": seg["duration"][loud].astype(np.float64),
+               "ratio": sx[loud] / med}
+    return out
