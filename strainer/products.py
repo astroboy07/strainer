@@ -257,6 +257,19 @@ def span_sqrt_sx(product: BandProduct, gps_start: float, gps_end: float) -> floa
     return float(np.sqrt(np.sum(w[ok] * sx[ok]) / np.sum(w[ok])))
 
 
+def _gain_meta(p: BandProduct) -> dict[str, Any]:
+    """The product's amplitude gains (in-band flattening, GWOSC anti-alias filter) for the export metadata."""
+    out: dict[str, Any] = {}
+    shape = p.attrs.get("inband_shape")
+    if shape is not None:
+        vals = [float(v) for v in np.ravel(shape)]
+        out["inband_shape"] = None if any(np.isnan(v) for v in vals) else vals
+    for key in ("inband_gain_fmin", "inband_gain_fmax", "gwosc_antialias_gain_fmin", "gwosc_antialias_gain_fmax"):
+        if key in p.attrs:
+            out[key] = float(p.attrs[key])
+    return out
+
+
 def export_rustyprune(
     products: list[BandProduct],
     out_dir: str | Path,
@@ -430,9 +443,16 @@ def export_rustyprune(
                 "source_product_gps_start": p.gps_start,
                 "source_product_n_samples": int(p.data.size),
                 "source_git_commit": str(p.attrs.get("strainer_git_commit", "unknown")),
+                **_gain_meta(p),
             }
             for i, p in enumerate(products)
         },
+        "amplitude_gain_convention": (
+            "A CW of strain amplitude A at frequency f appears in data.npy with amplitude "
+            "A g(f) gwosc_antialias_gain(f), g(f) = exp(-sum_k a_k (f - fc)^k / 2) with "
+            "(fc, a1, a2, ...) = inband_shape (g = 1 if null). Noise and sqrt_sx carry the same factors, so "
+            "detection statistics are unaffected; divide an estimated h0 by them (ISSUES.md R8)."
+        ),
         "notes": (
             "Gaps are zero-filled. rustyprune and pyloki have no mask input yet (ISSUES.md D1), so "
             "with sqrt_sx_mode='live' their noise 2F has mean ~4 x duty. mask.npy/window.npy are for "

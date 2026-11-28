@@ -166,7 +166,9 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--no-gating", action="store_true", help="high-pass and tapers only")
     c.add_argument("--work-dir", dest="work_dir", help="scratch parent (a private folder is made in it)")
     c.add_argument("--work-dtype", dest="work_dtype", choices=("float32", "float64"))
-    c.add_argument("--chunk-gb", dest="chunk_gb", type=float, help="channelizer output held at once (GB)")
+    c.add_argument("--chunk-gb", dest="chunk_gb", type=float,
+                   help="channelizer output held in scratch at once, GB (default: half of the free scratch "
+                        "space; each chunk reads all the strain again)")
     c.add_argument("--bad-strain", dest="bad_strain", choices=("raise", "drop"))
     c.add_argument("--keep-work", action="store_true")
     c.add_argument("--overwrite", action="store_true")

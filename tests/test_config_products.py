@@ -72,7 +72,9 @@ def _product(ifo: str = "H1", n0: int = -10, n: int = 200) -> BandProduct:
             "noise_segments": {"gps_start": 1238319104.0 + np.array([0.0, 450.0]), "duration": np.full(2, 450.0),
                                "duty": np.ones(2), "sx": np.array([1e-46, 9e-46])},
         },
-        attrs={"config": {"x": 1}, "dq_flags": ["DATA"], "n_gates": 3},
+        attrs={"config": {"x": 1}, "dq_flags": ["DATA"], "n_gates": 3, "inband_shape": [100.73, -0.4, 0.02],
+               "inband_gain_fmin": 0.99, "inband_gain_fmax": 1.01, "gwosc_antialias_gain_fmin": 0.9963,
+               "gwosc_antialias_gain_fmax": 0.9964},
     )
 
 
@@ -99,6 +101,9 @@ def test_export_rustyprune(tmp_path: Path) -> None:
     assert band["duration"] == 900 and band["ifos"] == ["H1", "L1"]
     meta = json.loads((out / "strainer_meta.json").read_text())
     assert meta["sqrt_sx_zero_filled"] < meta["sqrt_sx_live"]
+    det = meta["detectors"]["L1"]  # ISSUES.md R8: the amplitude gains travel with the export
+    assert det["inband_shape"] == [100.73, -0.4, 0.02] and det["gwosc_antialias_gain_fmax"] == 0.9964
+    assert "gwosc_antialias_gain" in meta["amplitude_gain_convention"]
     with pytest.raises(ValueError, match="grid"):
         export_rustyprune([h1], tmp_path / "r2", tstart=1238319104 + 1, duration=900, tseg=450,
                           allow_any_tstart=True)

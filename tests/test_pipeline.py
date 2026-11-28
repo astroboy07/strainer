@@ -55,6 +55,9 @@ def test_end_to_end(tmp_path: Path) -> None:
     q = read_product(paths[1])
     assert abs(q.sqrt_sx / 1e-23 - 1) < 0.03
     assert q.attrs["strainer_git_commit"]
+    # ISSUES.md R4: a product stores its own band, and a hash of the run's band list
+    assert json.loads(q.attrs["config"])["bands"] == [BandSpec(60, 1.0).to_list()] and q.attrs["n_bands_in_run"] == 2
+    assert q.attrs["bands_sha256"] == pr.attrs["bands_sha256"]
     with pytest.raises(FileExistsError):
         run_pipeline(_cfg(raw, tmp_path / "out"))
 
@@ -94,6 +97,13 @@ def test_work_dir_is_private_and_parallel_matches_serial(tmp_path: Path) -> None
         qa, qb = read_product(pa), read_product(pb)
         assert np.array_equal(qa.data, qb.data) and np.array_equal(qa.mask, qb.mask)
         assert qa.sqrt_sx == qb.sqrt_sx
+    # ISSUES.md R3: float32 scratch (strain and channelizer output) changes the products by ~1e-7
+    c = run_pipeline(_cfg(raw, tmp_path / "o3", work_dtype="float32"))
+    for pa, pc in zip(a, c):
+        qa, qc = read_product(pa), read_product(pc)
+        assert qc.data.dtype == np.float64
+        assert np.max(np.abs(qa.data - qc.data)) < 1e-5 * np.max(np.abs(qa.data))
+        assert abs(qc.sqrt_sx / qa.sqrt_sx - 1) < 1e-5
 
 
 def test_skip_existing(tmp_path: Path) -> None:
@@ -149,6 +159,42 @@ def test_long_transient_across_file_boundary_is_gated_whole(tmp_path: Path) -> N
     g = q.tables["gates"]
     assert len(g["gps_start"]) == 1
     assert g["gps_start"][0] <= edge - 100 and g["gps_end"][0] >= edge + 100
+
+
+def test_short_stretch_alone_in_a_file_is_gated(tmp_path: Path) -> None:
+    """ISSUES.md R6: a 20 s stretch with no PSD of its own is whitened by the run's PSD."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    f2 = EPOCH + 4096
+    tg = f2 + 2010.0
+    make_dataset(raw, gps_start=EPOCH, n_files=2, glitches=[(tg, 3e-20)],
+                 gaps=[(f2 - 100, f2 + 2000), (f2 + 2020, f2 + 4096)])  # nothing within the 64 s context
+    q = read_product(run_pipeline(_cfg(raw, tmp_path / "o"))[0])
+    assert (f2 + 2000, f2 + 2020) in zip(q.tables["stretches"]["gps_start"], q.tables["stretches"]["gps_end"])
+    g = q.tables["gates"]
+    assert len(g["gps_start"]) == 1 and g["gps_start"][0] < tg < g["gps_end"][0]
+    assert list(q.tables["gate_blocks"]["n_psd_segments"])[1] == 0
+
+
+def test_gates_do_not_spread_a_strong_line(tmp_path: Path) -> None:
+    """ISSUES.md R1: with a line 4e6 times the floor in the band, gates no longer raise its noise level."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    amp = 1e-23 * np.sqrt(2 * 4e6 / 1800)
+
+    def strong(t: np.ndarray) -> np.ndarray:
+        return amp * np.cos(2 * np.pi * F * (t - EPOCH) + 0.4)
+
+    glitches = [(EPOCH + s, 5e-20) for s in (700.3, 1900.2, 3000.6, 4700.1, 5900.4, 7100.7)]
+    make_dataset(raw, gps_start=EPOCH, n_files=2, signal=strong, glitches=glitches)
+    bands = [BandSpec(100.68, 0.1)]
+    cfg = dict(data_dir=raw, ifo="H1", bands=bands)
+    on = read_product(run_pipeline(PipelineConfig(out_dir=tmp_path / "on", gating=P, **cfg))[0])
+    off = read_product(run_pipeline(PipelineConfig(
+        out_dir=tmp_path / "off", gating=GateParams(white_fhi=400.0, line_fill=False), **cfg))[0])
+    assert len(on.tables["gates"]["gps_start"]) == 6
+    assert off.sqrt_sx / 1e-23 > 1.5 and abs(on.sqrt_sx / 1e-23 - 1) < 0.1
+    assert np.array_equal(on.window, off.window) and np.array_equal(on.mask, off.mask)
 
 
 def test_cli_plan_and_clean(tmp_path: Path) -> None:

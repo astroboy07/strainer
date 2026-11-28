@@ -22,8 +22,13 @@ boundaries are never data edges. Per run:
    zeroed from ``gate_pad`` s before its first to ``gate_pad`` s after its
    last crossing, with ``gate_taper`` s Hann tapers outside (inverse Tukey).
    One gate list (GPS) then applies to every band.
+5. **Line fill.** A gate also removes the strong lines for its ~10 s, which
+   spreads their power over about +-0.25 Hz. When the channelizer reads a
+   block, the narrowband content around every strong line is interpolated
+   across the block's gates and put back (:func:`fill_lines`), so the gates
+   remove only the rest.
 
-The total multiplicative window of the strain is
+The total multiplicative window of the broadband noise is
 ``W(t) = DQ stretch x edge taper x gates``. The conditioned strain written per
 run is ``high-passed strain x DQ stretch x edge taper``; gates are applied
 when the channelizer reads it (:class:`ConditionedStrain`), so the gate list
@@ -46,7 +51,8 @@ from typing import Literal
 import h5py
 import numpy as np
 import numpy.typing as npt
-from scipy import signal
+from scipy import fft as sfft
+from scipy import ndimage, signal
 
 from .inventory import RawFile
 
@@ -63,6 +69,7 @@ __all__ = [
     "detect_gates",
     "detect_gates_run",
     "edge_ramp",
+    "fill_lines",
     "gate_window",
     "good_stretches",
     "highpass_zero_phase",
@@ -108,6 +115,19 @@ class GateParams:
     # run's median PSD, so a file full of glitches (a "storm") is still
     # whitened by quiet-time noise and its glitches stand out (ISSUES.md A12).
     ref_psd: bool = True
+    # Keep strong lines through the gates (ISSUES.md R1). A gate removes a line
+    # for ~10 s, which spreads its power over about +-0.25 Hz; for a line 1e6
+    # times the floor that raises the noise of its band several times. Per
+    # channelizer block, the narrowband content around every strong line is
+    # interpolated across the gates from the data around them and put back;
+    # only the rest is gated. A line is strong where the block periodogram,
+    # summed over +- line_fill_halfwidth Hz, exceeds line_fill_min_ratio times
+    # the floor of one bin: 3000 in a 7200 s block is a line with the power of
+    # 0.42 Hz of noise, which the gates would spread as ~1 % of the floor.
+    line_fill: bool = True
+    line_fill_min_ratio: float = 3e3
+    line_fill_halfwidth: float = 0.005  # Hz
+    line_fill_iterations: int = 3
 
     def __post_init__(self) -> None:
         def bad(msg: str) -> None:
@@ -131,6 +151,8 @@ class GateParams:
             bad("threshold must be positive")
         if self.low_threshold is not None and not (0 < self.low_threshold <= self.threshold):
             bad("low_threshold must be None or in (0, threshold]")
+        if self.line_fill_min_ratio <= 1 or self.line_fill_halfwidth < 0 or self.line_fill_iterations < 1:
+            bad("need line_fill_min_ratio > 1, line_fill_halfwidth >= 0 and line_fill_iterations >= 1")
 
     def as_attrs(self) -> dict[str, str | int | float | bool]:
         """Flat dict for HDF5 attrs (prefix ``gating_``; None is stored as "none")."""
@@ -558,7 +580,10 @@ def detect_gates_run(
     or within ``cluster_window``), so a transient on a file boundary is gated
     once and in full, and one longer than the context is not cut off
     (ISSUES.md A12). With ``ref_psd`` each block is whitened by the lower of
-    its own and the run's median PSD.
+    its own and the run's median PSD. A file whose stretches are all too
+    short for a PSD of their own is whitened by the run's median PSD
+    (``n_psd_segments`` 0 in *blocks*); it is skipped only if no file of the
+    run has a PSD.
 
     Returns
     -------
@@ -591,6 +616,8 @@ def detect_gates_run(
         psds.append(block_psd(block(lo, hi), st, p, fs) if st else None)
     have = [q[0] for q in psds if q is not None]
     ref = np.median(np.stack(have), axis=0) if (p.ref_psd and len(have) >= 3) else None
+    # for a file whose stretches are all too short for a PSD of their own (ISSUES.md R6)
+    fallback = np.median(np.stack(have), axis=0) if have else None
 
     found: list[tuple[int, int, int, float]] = []  # [start, end) in epoch samples, peak sample, peak
     blocks: list[dict[str, float]] = []
@@ -598,14 +625,17 @@ def detect_gates_run(
         info: dict[str, float] = {"gps_start": f.gps_start, "sigma": float("nan"), "n_psd_segments": 0, "n_gates": 0}
         blocks.append(info)
         if est is None:
-            continue
-        psd = est[0] if ref is None else np.minimum(est[0], ref)
+            if fallback is None or not st:
+                continue
+            psd, n_seg = fallback, 0
+        else:
+            psd, n_seg = (est[0] if ref is None else np.minimum(est[0], ref)), est[1]
         x = block(lo, hi)
         a_ok = edge_zone if lo > g0 else 0
         b_ok = len(x) - edge_zone if hi < run_end else len(x)
         clusters, det = detect_gates(x, st, p, fs, psd=psd, valid=(a_ok, b_ok))
         info.update(det)
-        info["n_psd_segments"] = est[1]
+        info["n_psd_segments"] = n_seg
         k_lo = (lo - epoch) * fs
         for first, last, k, peak in clusters:
             found.append((k_lo + first, k_lo + last + 1, k_lo + k, peak))
@@ -627,6 +657,119 @@ def detect_gates_run(
     return gates, blocks
 
 
+#: Cosine ramp (s) at both ends of a block for the line estimate of :func:`fill_lines`;
+#: the width (Hz) of the chunks whose lower quartile is the local noise floor, also the
+#: reach of a gate's leakage; and how far below the strongest line within that reach a
+#: bin may be and still count as a line rather than as that line's leakage.
+LINE_FILL_RAMP = 600.0
+LINE_FILL_BASELINE_HZ = 0.25
+LINE_FILL_LOCAL = 1e-2
+
+
+def fill_lines(
+    x: npt.NDArray[np.float64],
+    w_gate: npt.NDArray[np.floating],
+    w_stretch: npt.NDArray[np.floating],
+    fs: int,
+    p: GateParams,
+) -> tuple[npt.NDArray[np.float64], dict[str, int]]:
+    """Put the strong lines back into the gates of one block (ISSUES.md R1).
+
+    Parameters
+    ----------
+    x
+        Conditioned, gated strain of a block: ``w_stretch * w_gate * strain``.
+    w_gate
+        Gate window (1 outside the gates).
+    w_stretch
+        Stretch window: 1 inside the DQ-good stretches, their edge tapers, 0 outside.
+
+    Returns
+    -------
+    y
+        ``x + (1 - w_gate) w_stretch L``, with L the narrowband content of the
+        strain around its strong lines, interpolated across the gates. *x*
+        itself if the block has no gate or no strong line.
+    info
+        ``bins``: number of spectrum bins kept (0 if nothing was done).
+
+    Notes
+    -----
+    M is the set of spectrum bins with a strong line nearby: the block's
+    periodogram, summed over +- ``line_fill_halfwidth``, exceeds
+    ``line_fill_min_ratio`` times the local floor of one bin (lower quartile of
+    0.25 Hz chunks) and 1 % of the largest such sum within 0.25 Hz. What a
+    gate leaks is set by a line's total power, so a line counts the same
+    whether it is one bin wide or wanders; the second condition keeps the
+    leakage that the gates have already made around a very strong line out of
+    M (with it in M, nothing could be interpolated). L is found by
+    Papoulis-Gerchberg iteration: restrict the spectrum of the gated block to
+    M, transform back, put the result where the window is below 1, repeat.
+    Only gated data go in, so nothing of a glitch comes back; what does come
+    back inside a gate is confined to M, i.e. to within a few mHz of lines
+    that the products list anyway. Gaps between stretches stay empty.
+    """
+    n = x.size
+    info = {"bins": 0}
+    if not np.any(w_gate < 1):
+        return x, info
+    T = n / fs
+    m = min(int(round(LINE_FILL_RAMP * fs)), n // 4)
+    c = np.ones(n)
+    ramp = edge_ramp(m)
+    c[:m] = ramp
+    c[n - m :] = ramp[::-1]
+    X = sfft.rfft(c * x)
+    P = X.real**2 + X.imag**2
+    chunk = max(16, int(round(LINE_FILL_BASELINE_HZ * T)))
+    nfull = P.size // chunk
+    if nfull < 1:
+        return x, info
+    q = np.partition(P[: nfull * chunk].reshape(nfull, chunk), chunk // 4, axis=1)[:, chunk // 4]
+    floor = q / (-np.log(0.75))  # lower quartile of exponential bins -> mean
+    # P -> ratio to the local floor, in place
+    with np.errstate(divide="ignore", invalid="ignore"):
+        Pv = P[: nfull * chunk].reshape(nfull, chunk)  # a view
+        Pv /= floor[:, None]
+        P[nfull * chunk :] /= floor[-1]
+    del Pv
+    P[~np.isfinite(P)] = 0.0
+    f_lo = p.hp_pass if p.hp_type == "fir" else 0.0
+    P[: int(np.ceil(f_lo * T))] = 0.0
+    P[int(0.98 * (fs / 2) * T) :] = 0.0
+    # power within +- halfwidth of each bin: a line counts by its total power, whatever its width
+    d = min(int(np.ceil(p.line_fill_halfwidth * T)), (P.size - 1) // 2)
+    cs = np.cumsum(P)
+    del P
+    S = np.empty(cs.size)
+    S[: d + 1] = cs[d : 2 * d + 1]
+    S[d + 1 : cs.size - d] = cs[2 * d + 1 :] - cs[: -2 * d - 1]
+    S[cs.size - d :] = cs[-1] - cs[cs.size - 2 * d - 1 : -d - 1]
+    del cs
+    keep = S > p.line_fill_min_ratio
+    if not keep.any():
+        return x, info
+    # The gates spread ~1e-4 of a line's power over +-0.25 Hz. Next to a very strong line that skirt passes
+    # the test above, and with the skirt in M nothing could be interpolated across a gate. So a bin must also
+    # stand out against the strongest line within 0.25 Hz.
+    reach = int(round(LINE_FILL_BASELINE_HZ * T))
+    keep &= S > LINE_FILL_LOCAL * ndimage.maximum_filter1d(S, 2 * reach + 1, mode="nearest")
+    del S
+    info["bins"] = int(keep.sum())
+    hole = (1.0 - np.asarray(w_gate, dtype=np.float32) * np.asarray(w_stretch, dtype=np.float32))
+    L = None
+    for k in range(p.line_fill_iterations):
+        if k:
+            X = sfft.rfft(c * (x + hole * L))
+        X[~keep] = 0.0
+        L = sfft.irfft(X, n)
+    del X, hole
+    y = np.array(x, dtype=np.float64)
+    g = np.flatnonzero(w_gate < 1)
+    y[g] += (1.0 - w_gate[g].astype(np.float64)) * w_stretch[g] * L[g]
+    return y, info
+
+
 class ConditionedStrain:
     """Reader of the conditioned, gated strain of all runs, for the channelizer.
 
@@ -646,6 +789,7 @@ class ConditionedStrain:
         self.runs = list(runs)
         self.epoch = epoch
         self.taper = int(round(p.gate_taper * self.fs))
+        self.edge = int(round(p.edge_taper * self.fs))
         self._starts = np.array([g.k_start for g in gates], dtype=np.int64)
         self._ends = np.array([g.k_end for g in gates], dtype=np.int64)
         self._maxlen = int((self._ends - self._starts).max()) if len(gates) else 0
@@ -663,20 +807,55 @@ class ConditionedStrain:
             m = min(n - a, x.shape[0] - src0)
             if m > 0:
                 out[a : a + m] = x[src0 : src0 + m]
-        if len(self._starts):
-            k0 = (gps_start - self.epoch) * fs
-            lo = np.searchsorted(self._starts, k0 - self.taper - self._maxlen)
-            hi = np.searchsorted(self._starts, k0 + n + self.taper)
-            sel = [
-                (int(s - k0), int(e - k0))
-                for s, e in zip(self._starts[lo:hi], self._ends[lo:hi])
-                if e + self.taper > k0 and s - self.taper < k0 + n
-            ]
-            # apply each gate only on its own span (a full-length window costs a block-sized array)
-            for i0, i1 in sel:
-                a, b = max(0, i0 - self.taper), min(n, i1 + self.taper)
-                out[a:b] *= gate_window(b - a, [(i0 - a, i1 - a)], self.taper)
+        # apply each gate only on its own span (a full-length window costs a block-sized array)
+        for i0, i1 in self._gates_in(gps_start, n):
+            a, b = max(0, i0 - self.taper), min(n, i1 + self.taper)
+            out[a:b] *= gate_window(b - a, [(i0 - a, i1 - a)], self.taper)
         return out
+
+    def _gates_in(self, gps_start: int, n: int) -> list[tuple[int, int]]:
+        """Zeroed ranges ``(i0, i1)`` (samples from *gps_start*) of the gates that touch the block."""
+        if not len(self._starts):
+            return []
+        k0 = (gps_start - self.epoch) * self.fs
+        lo = np.searchsorted(self._starts, k0 - self.taper - self._maxlen)
+        hi = np.searchsorted(self._starts, k0 + n + self.taper)
+        return [
+            (int(s - k0), int(e - k0))
+            for s, e in zip(self._starts[lo:hi], self._ends[lo:hi])
+            if e + self.taper > k0 and s - self.taper < k0 + n
+        ]
+
+    def weights(self, gps_start: int, n: int) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+        """Gate window and stretch window of the block (see :func:`fill_lines`).
+
+        ``reader(gps_start, n)`` is ``w_stretch * w_gate`` times the high-passed strain.
+        """
+        fs = self.fs
+        w_gate = np.ones(n, dtype=np.float32)
+        for i0, i1 in self._gates_in(gps_start, n):
+            a, b = max(0, i0 - self.taper), min(n, i1 + self.taper)
+            w_gate[a:b] *= gate_window(b - a, [(i0 - a, i1 - a)], self.taper).astype(np.float32)
+        w_stretch = np.zeros(n, dtype=np.float32)
+        t1 = gps_start + n / fs
+        for r in self.runs:
+            if r.gps_end <= gps_start or r.gps_start >= t1:
+                continue
+            for a_s, b_s in r.stretches:
+                a, b = (a_s - gps_start) * fs, (b_s - gps_start) * fs  # the stretch, in block samples
+                if b <= 0 or a >= n:
+                    continue
+                w_stretch[max(a, 0) : min(b, n)] = 1.0
+                mm = min(self.edge, (b - a) // 2)
+                if mm > 0:
+                    ramp = edge_ramp(mm).astype(np.float32)
+                    lo, hi = max(a, 0), min(a + mm, n)  # rising ramp on [a, a + mm)
+                    if hi > lo:
+                        w_stretch[lo:hi] = ramp[lo - a : hi - a]
+                    lo, hi = max(b - mm, 0), min(b, n)  # falling ramp on [b - mm, b)
+                    if hi > lo:
+                        w_stretch[lo:hi] = ramp[::-1][lo - (b - mm) : hi - (b - mm)]
+        return w_gate, w_stretch
 
 
 # ----------------------------------------------------------------------------

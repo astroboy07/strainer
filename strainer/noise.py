@@ -13,9 +13,11 @@ averaged over all segments (each normalised by its own Sx), relative to a
 running-median baseline: a run of bins is a line if one bin exceeds the
 baseline at a false-alarm probability of ``line_false_alarm`` per product
 (exact Gamma tail for the number of segments), and the run extends while its
-bins exceed a looser level. Sx is then the mean power of the remaining bins;
-lines and Sx are iterated three times. Partly gated segments are normalised
-by their window.
+bins exceed a looser level. Features too wide for that baseline (a wandering
+mains line) are found against a second, wide baseline: the running lower
+quartile over 0.25 Hz (ISSUES.md R2). Sx is then the mean power of the
+remaining bins; lines and Sx are iterated three times. Partly gated segments
+are normalised by their window.
 
 The product's ``sqrt_sx`` is the live-time average ``sqrt(<Sx>)``: with one
 variance for all data (the searches today), the noise 2F has mean 4 exactly
@@ -37,6 +39,7 @@ __all__ = [
     "NoiseEstimate",
     "estimate_noise",
     "excess_power_veto",
+    "find_broad_lines",
     "find_lines",
     "gwosc_antialias_gain",
     "inband_shape",
@@ -60,6 +63,8 @@ class NoiseEstimate:
     spectrum: dict[str, npt.NDArray] = field(default_factory=dict)
     #: lines: freq (Hz, absolute), ratio (peak bin of each flagged run of bins)
     lines: dict[str, npt.NDArray] = field(default_factory=dict)
+    #: broad lines (ISSUES.md R2): freq_lo, freq_hi (Hz, absolute), ratio (peak bin, power / Sx)
+    broad_lines: dict[str, npt.NDArray] = field(default_factory=dict)
     #: var(data) over fully good samples / (sqrt_sx^2 B); 1 - ~2.5 mHz/B expected (edge roll-off)
     variance_ratio: float = float("nan")
     n_segments_used: int = 0
@@ -98,14 +103,59 @@ def find_lines(
     return out
 
 
-def _running_median(r: npt.NDArray[np.float64], k: int) -> npt.NDArray[np.float64]:
-    """Median of the up to *k* values centred on each element (the window shrinks at the ends)."""
+def _running_quantile(r: npt.NDArray[np.float64], k: int, q: float = 0.5) -> npt.NDArray[np.float64]:
+    """Quantile *q* of the up to *k* values centred on each element (the window shrinks at the ends)."""
     h = k // 2
     if r.size <= k:
-        return np.full(r.size, float(np.median(r)))
+        return np.full(r.size, float(np.quantile(r, q)))
     padded = np.concatenate((np.full(h, np.nan), r, np.full(h, np.nan)))
     win = np.lib.stride_tricks.sliding_window_view(padded, 2 * h + 1)
-    return np.nanmedian(win, axis=1)
+    return np.nanmedian(win, axis=1) if q == 0.5 else np.nanquantile(win, q, axis=1)
+
+
+def _running_median(r: npt.NDArray[np.float64], k: int) -> npt.NDArray[np.float64]:
+    """Median of the up to *k* values centred on each element (the window shrinks at the ends)."""
+    return _running_quantile(r, k, 0.5)
+
+
+def find_broad_lines(
+    ratio: npt.NDArray[np.float64], usable: npt.NDArray[np.bool_], n_segments: int, df: float, params: NoiseParams
+) -> npt.NDArray[np.bool_]:
+    """Bins of features too wide for :func:`find_lines` (ISSUES.md R2).
+
+    :func:`find_lines` compares each bin with a running median a few tens of
+    bins wide, so a bump wider than about half of that (the wandering 60 Hz
+    mains line, say) is taken for the noise floor. Here the baseline is the
+    running lower quartile of the usable bins over ``broad_baseline_hz`` (the
+    whole band if it is narrower), which stays at the floor as long as the
+    feature covers less than about 70 % of that width. A run of bins above
+    ``broad_extend_ratio`` times the baseline is flagged if its peak exceeds
+    ``broad_min_ratio`` times the baseline and the seed level of
+    :func:`find_lines` (so few segments cannot give false flags). The band's
+    smooth slope must already be removed (in-band flattening), or be small
+    next to ``broad_min_ratio``.
+    """
+    out = np.zeros(ratio.size, dtype=bool)
+    if params.broad_min_ratio is None or n_segments < 1:
+        return out
+    idx = np.flatnonzero(usable & np.isfinite(ratio))
+    if idx.size < 16:
+        return out
+    r = ratio[idx]
+    k = min(int(round(params.broad_baseline_hz / df)), idx.size) | 1
+    q25 = stats.gamma.ppf(0.25, a=n_segments, scale=1.0 / n_segments)
+    base = _running_quantile(r, k, 0.25) / q25
+    rel = r / np.where(base > 0, base, np.inf)
+    seed = max(params.broad_min_ratio,
+               stats.gamma.isf(params.line_false_alarm / idx.size, a=n_segments, scale=1.0 / n_segments))
+    ext = max(params.broad_extend_ratio,
+              stats.gamma.isf(params.line_extend_false_alarm, a=n_segments, scale=1.0 / n_segments))
+    lab, nlab = ndimage.label(rel > ext)
+    if nlab:
+        peak = ndimage.maximum(rel, lab, index=np.arange(1, nlab + 1))
+        good = np.flatnonzero(peak > seed) + 1
+        out[idx[np.isin(lab, good)]] = True
+    return out
 
 
 def _gamma_median(n: int) -> float:
@@ -165,10 +215,14 @@ def estimate_noise(
         del X
         keep = flat.copy()
         sx_u = np.median(P[:, keep], axis=1) / np.log(2.0)  # first pass: median of exponential bins
+        skirt = np.ones(2 * halfwidth + 1, dtype=bool)
         for _ in range(3):
             ratio = np.mean(P / sx_u[:, None], axis=0)
             line_bins = find_lines(ratio, flat, used.size, params)
-            grown = ndimage.binary_dilation(line_bins, structure=np.ones(2 * halfwidth + 1, dtype=bool))
+            grown = ndimage.binary_dilation(line_bins, structure=skirt)
+            # broad features, against a wide baseline of the bins that are not narrow lines
+            broad_bins = find_broad_lines(ratio, flat & ~grown, used.size, df, params)
+            grown |= ndimage.binary_dilation(broad_bins, structure=skirt)
             keep_new = flat & ~grown
             if keep_new.sum() < 8:
                 break
@@ -191,6 +245,17 @@ def estimate_noise(
     lab, nlab = ndimage.label(seeds)
     peaks = (np.array(ndimage.maximum_position(ratio, lab, index=np.arange(1, nlab + 1)), dtype=np.int64).ravel()
              if nlab else np.zeros(0, np.int64))
+    # broad features: the runs of excluded bins that hold a broad-line bin
+    b_lo = b_hi = b_peak = np.zeros(0)
+    if used.size:
+        narrow = ndimage.binary_dilation(seeds, structure=np.ones(2 * halfwidth + 1, dtype=bool))
+        broad_bins = find_broad_lines(ratio, flat & ~narrow, int(used.size), df, params)
+        blab, nb = ndimage.label(broad_bins)
+        if nb:
+            sl = ndimage.find_objects(blab)
+            b_lo = np.array([fmin + freqs[s_[0].start] for s_ in sl])
+            b_hi = np.array([fmin + freqs[s_[0].stop - 1] for s_ in sl])
+            b_peak = np.array(ndimage.maximum(ratio, blab, index=np.arange(1, nb + 1)), dtype=np.float64).ravel()
     return NoiseEstimate(
         sqrt_sx=float(np.sqrt(mean_sx)),
         sqrt_sx_harmonic=float(np.sqrt(harm_sx)),
@@ -204,6 +269,7 @@ def estimate_noise(
         },
         spectrum={"freq": fmin + freqs, "ratio": ratio, "flat": flat, "excluded": line_bins},
         lines={"freq": fmin + freqs[peaks], "ratio": ratio[peaks] if peaks.size else np.zeros(0)},
+        broad_lines={"freq_lo": b_lo, "freq_hi": b_hi, "ratio": b_peak},
         variance_ratio=var_ratio,
         n_segments_used=int(used.size),
         line_bins=line_bins,
@@ -339,9 +405,10 @@ def excess_power_veto(
 
     For each length t in ``params.excess_scales``, shortest first, windows of
     ``W = max(2, t fs)`` samples step by W/4. A window with at least
-    ``min_live`` W live samples whose mean ``z = data^2 / scale`` exceeds
-    ``chi2.isf(p, W) / W`` is zeroed, with p the false-alarm probability per
-    band and length divided by the number of windows. Samples zeroed at one
+    ``min_live`` W live samples whose mean ``z = data^2 / scale`` over its k
+    live samples exceeds ``chi2.isf(p, k) / k`` is zeroed, with p the
+    false-alarm probability per band and length divided by the number of
+    windows. Samples zeroed at one
     length are not live at the next, so an episode is cut at the shortest
     length that sees it. For Gaussian noise the expected loss is about
     ``excess_false_alarm`` windows per length per band.
@@ -368,8 +435,12 @@ def excess_power_veto(
         if not ok.any():
             continue
         mean = (cz[starts + W] - cz[starts]) / np.maximum(k, 1)
-        thr = stats.chi2.isf(params.excess_false_alarm / int(ok.sum()), W) / W
-        sel = ok & (mean > thr)
+        # threshold for each window's own live count (ISSUES.md R5): a mean of k < W
+        # samples scatters more than one of W
+        counts = np.arange(W + 1)
+        thr_k = np.full(W + 1, np.inf)
+        thr_k[1:] = stats.chi2.isf(params.excess_false_alarm / int(ok.sum()), counts[1:]) / counts[1:]
+        sel = ok & (mean > thr_k[k])
         for a, m in zip(starts[sel], mean[sel]):
             hits.append((int(a), int(a) + W, float(m)))
             live[a : a + W] = False

@@ -238,6 +238,14 @@ class NoiseParams:
     line_extend_false_alarm: float = 0.05
     #: Width (bins) of the running median that defines the local baseline.
     baseline_bins: int = 31
+    #: Broad lines (wider than the local baseline can see, e.g. the wandering
+    #: 60 Hz mains line; ISSUES.md R2): bins above ``broad_min_ratio`` times a
+    #: wide baseline, the running lower quartile over ``broad_baseline_hz``
+    #: (the whole band if it is narrower), extended down to
+    #: ``broad_extend_ratio``. ``broad_min_ratio = None`` turns this off.
+    broad_min_ratio: float | None = 1.5
+    broad_extend_ratio: float = 1.25
+    broad_baseline_hz: float = 0.25
 
     def __post_init__(self) -> None:
         if not (self.segment > 0 and float(self.segment).is_integer()):
@@ -248,6 +256,10 @@ class NoiseParams:
             raise ValueError("NoiseParams false-alarm probabilities must be in (0, 1)")
         if self.taper_beta < 0 or self.baseline_bins < 3:
             raise ValueError("NoiseParams.taper_beta must be >= 0 and baseline_bins >= 3")
+        if self.broad_min_ratio is not None and not (1 < self.broad_extend_ratio <= self.broad_min_ratio):
+            raise ValueError("NoiseParams needs 1 < broad_extend_ratio <= broad_min_ratio")
+        if not self.broad_baseline_hz > 0:
+            raise ValueError("NoiseParams.broad_baseline_hz must be positive")
 
 
 @dataclass(frozen=True)
@@ -321,10 +333,14 @@ class PipelineConfig:
     skip_existing: bool = False
     #: Worker processes for conditioning, channelizing and the per-band steps.
     workers: int = 1
-    #: Storage type of the conditioned strain in the scratch folder.
+    #: Storage type of the scratch arrays (conditioned strain and channelizer
+    #: output). float32 halves the scratch space; products are float64 either way.
     work_dtype: str = "float64"
-    #: Channelizer output held at once, GB (bands are processed in chunks).
-    chunk_gb: float = 8.0
+    #: Channelizer output held in the scratch folder at once, GB. Bands are
+    #: processed in chunks of this size and every chunk reads all the strain
+    #: again, so few chunks are much faster (ISSUES.md R3). None: half of the
+    #: free space of the scratch disk, in one chunk if everything fits.
+    chunk_gb: float | None = None
     #: DQ-good seconds with NaN/inf or constant strain: "raise" (default, ISSUES.md
     #: E5) or "drop" them (treated as DQ-bad, counted in the products).
     bad_strain: str = "raise"
@@ -375,8 +391,8 @@ class PipelineConfig:
         self.workers = int(self.workers)
         if self.work_dtype not in ("float32", "float64"):
             raise ValueError("work_dtype must be 'float32' or 'float64'")
-        if not self.chunk_gb > 0:
-            raise ValueError("chunk_gb must be positive")
+        if self.chunk_gb is not None and not self.chunk_gb > 0:
+            raise ValueError("chunk_gb must be positive (or None for automatic)")
         if self.bad_strain not in ("raise", "drop"):
             raise ValueError("bad_strain must be 'raise' or 'drop'")
 

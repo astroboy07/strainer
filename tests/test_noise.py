@@ -25,6 +25,48 @@ def test_white_noise_level_and_line() -> None:
     assert est.n_segments_used == 20
 
 
+def _coloured(psd_of_f, band: float, nseg: int, seed: int) -> np.ndarray:
+    """Gaussian noise at 2 * band Hz with one-sided PSD ``psd_of_f(f)``, f from the band's lower edge."""
+    rng = np.random.default_rng(seed)
+    fs = 2 * band
+    n = int(round(1800 * fs)) * nseg
+    f = np.fft.rfftfreq(n, 1 / fs)
+    X = (rng.normal(size=f.size) + 1j * rng.normal(size=f.size)) * np.sqrt(psd_of_f(f) * n * fs / 4)
+    return np.fft.irfft(X, n)
+
+
+def _estimate(x: np.ndarray, band: float):
+    w = np.ones(x.size, dtype=np.float32)
+    return estimate_noise(x, w, w == 1, fmin=60.0, band=band, epoch=0, n0=0, guard=0.0022, params=NoiseParams())
+
+
+def test_broad_line_is_listed_and_kept_out_of_sx() -> None:
+    """ISSUES.md R2: a 20 mHz wide bump (a wandering mains line) was taken for the noise floor."""
+    def bump(f: np.ndarray) -> np.ndarray:
+        return 1.0 + 9.0 * np.exp(-0.5 * ((f - 0.05) / (0.020 / 2.355)) ** 2)
+
+    est = _estimate(_coloured(bump, 0.1, 200, 3), 0.1)
+    assert abs(est.sqrt_sx**2 - 1.0) < 0.08  # was 3.05, the band mean
+    b = est.broad_lines
+    assert b["freq_lo"].size == 1 and b["freq_lo"][0] < 60.04 and b["freq_hi"][0] > 60.06 and b["ratio"][0] > 5
+    off = NoiseParams(broad_min_ratio=None)
+    w = np.ones(200 * 360, dtype=np.float32)
+    x = _coloured(bump, 0.1, 200, 3)
+    assert estimate_noise(x, w, w == 1, fmin=60.0, band=0.1, epoch=0, n0=0, guard=0.0022,
+                          params=off).sqrt_sx ** 2 > 2.5
+
+
+def test_no_false_broad_lines() -> None:
+    """White noise with 1 to 200 segments, and a 30 % slope across a 0.5 Hz band, give no broad line."""
+    for nseg, seeds in ((1, 30), (4, 30), (30, 20), (200, 5)):
+        for seed in range(seeds):
+            est = _estimate(_coloured(lambda f: np.ones_like(f), 0.1, nseg, 100 + seed), 0.1)
+            assert est.broad_lines["freq_lo"].size == 0, (nseg, seed)
+    est = _estimate(_coloured(lambda f: 1.0 + 0.6 * f, 0.5, 100, 7), 0.5)
+    assert est.broad_lines["freq_lo"].size == 0 and est.lines["freq"].size == 0
+    assert abs(est.sqrt_sx**2 / 1.15 - 1) < 0.03  # the band mean of a smooth slope
+
+
 def test_veto_removes_transient_not_line_or_noise() -> None:
     x = _noise(1)
     t = np.arange(N) / FS
@@ -66,6 +108,31 @@ def test_excess_power_veto() -> None:
     a2, _, _ = excess_power_veto(clean, w2, w2 == 1, robust_scale(clean, w2, epoch=0, n0=0, fs=fs, segment=1800),
                                  fs, VetoParams())
     assert a2.size == 0
+
+
+def test_excess_power_veto_partly_live_window() -> None:
+    """ISSUES.md R5: a window with k < W live samples is tested against the k-sample threshold."""
+    from scipy import stats
+
+    from strainer.config import VetoParams
+    from strainer.noise import excess_power_veto
+
+    fs, W = 0.2, 20
+    params = VetoParams(excess_scales=(100.0,))
+
+    def run(c: float) -> int:
+        x = np.full(2000, 0.1)
+        w = np.ones(x.size, np.float32)
+        w[1000:1005] = 0.0  # 5 dead samples, then 15 raised ones: the window from 1000 has k = 15
+        x[1005:1020] = np.sqrt(c)
+        a, _, _ = excess_power_veto(x, w, w == 1, np.ones(x.size), fs, params)
+        return a.size
+
+    n_ok = len(range(0, 2000 - W + 1, W // 4))
+    thr = {k: stats.chi2.isf(params.excess_false_alarm / n_ok, k) / k for k in (15, 20)}
+    assert thr[15] > thr[20]
+    assert run(0.5 * (thr[20] + thr[15])) == 0  # above the 20-sample level, below the 15-sample one
+    assert run(1.2 * thr[15]) == 1
 
 
 def test_inband_shape_fit() -> None:

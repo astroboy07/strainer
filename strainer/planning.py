@@ -145,8 +145,10 @@ def plan_bands(
                                   t_ref_frac=t_ref_frac, doppler=doppler, guard=g)
             raise ValueError(
                 f"at {cur:.4f} Hz a {float(B)} Hz band leaves {max(hi - cur, 0):.4f} Hz usable "
-                f"(Doppler {doppler * cur:.4f} Hz and spin-down drift [{d_lo:.4g}, {d_hi:.4g}] Hz each side); "
-                "use a wider band"
+                f"(Doppler {doppler * cur:.4f} Hz and spin-down drift [{d_lo:.4g}, {d_hi:.4g}] Hz each side)"
+                + (f", below min_efficiency = {min_efficiency} of the band; lower min_efficiency, narrow the "
+                   "spin-down range, or allow wider bands" if bandwidth == "auto" and hi - cur > 1e-6
+                   else "; use a wider band")
             )
         B, hi = chosen
         top = min(hi, float(f_hi))

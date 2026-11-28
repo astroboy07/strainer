@@ -14,9 +14,13 @@ Steps (``docs/cleaning_pipeline.md`` explains each and why):
    (:func:`conditioning.detect_gates_run`).
 5. **Channelizing.** One FFT per 2 h block serves every band: real series at
    exactly 2B, heterodyned at fmin against the global epoch
-   (:class:`channelize.FFTChannelizer`). Bands are processed in chunks of at
-   most ``chunk_gb``; each block's output goes straight to a memory-mapped
-   scratch file, so memory does not grow with the number of bands or days.
+   (:class:`channelize.FFTChannelizer`). Strong lines are first put back into
+   the block's gates (:func:`conditioning.fill_lines`), so that a gate does
+   not spread them over their band. Each block's output goes straight
+   to a memory-mapped scratch file, so memory does not grow with the number
+   of bands or days. If the scratch disk cannot hold all bands at once they
+   are processed in chunks of at most ``chunk_gb``, one pass over the strain
+   per chunk.
 6. **Window and mask** of each output sample from the DQ stretches, tapers and
    gates (computed once per bandwidth); samples with no live data are set to
    exactly 0.
@@ -40,6 +44,7 @@ or ``python -m strainer clean --help``.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -68,10 +73,12 @@ from .conditioning import (
     ConditionedRun,
     ConditionedStrain,
     Gate,
+    GateParams,
     RunData,
     check_strain,
     condition_run,
     detect_gates_run,
+    fill_lines,
     output_window,
 )
 from .config import BandSpec, PipelineConfig
@@ -199,7 +206,7 @@ class _RunResult:
 def _task_condition(i: int, rd: RunData) -> _RunResult:
     cfg: PipelineConfig = _G["cfg"]
     t0 = time.perf_counter()
-    dtype = np.float32 if cfg.work_dtype == "float32" else np.float64
+    dtype = _scratch_dtype(cfg)
     cond = condition_run(rd, cfg.gating, Path(_G["work"]) / f"run{i:04d}_{rd.gps_start}.npy", dtype=dtype)
     gates, blocks = detect_gates_run(cond, cfg.gating, cfg.epoch, context=cfg.gate_context)
     kept = np.zeros(rd.duration, dtype=bool)
@@ -228,10 +235,17 @@ class _Chunk:
     ranges: dict[Fraction, tuple[int, int]]  # bandwidth -> (n0, n1)
 
 
-def _task_channelize(chunk: _Chunk, blocks: Sequence[int]) -> int:
-    """Channelize *blocks* for every band of *chunk* into its scratch arrays."""
+def _task_channelize(chunk: _Chunk, blocks: Sequence[int]) -> tuple[int, int, int]:
+    """Channelize *blocks* for every band of *chunk* into its scratch arrays.
+
+    Returns the number of blocks with data, of blocks whose gates got the
+    strong lines back (ISSUES.md R1) and the largest number of spectrum bins
+    kept for that.
+    """
     chan: FFTChannelizer = _G["chan"]
     reader: ConditionedStrain = _G["reader"]
+    gating: GateParams = _G["cfg"].gating
+    n_data = n_filled = max_bins = 0
     out = {B: np.load(path, mmap_mode="r+") for B, path in chunk.files.items()}
     pos = {i: (B, r) for B, idx in chunk.rows.items() for r, i in enumerate(idx)}
     try:
@@ -239,6 +253,13 @@ def _task_channelize(chunk: _Chunk, blocks: Sequence[int]) -> int:
             block = np.asarray(reader(chan.block_start(b), chan.N), dtype=np.float64)
             if not block.any():
                 continue  # the scratch arrays start as zeros
+            n_data += 1
+            if gating.line_fill and gating.detect:
+                w_gate, w_stretch = reader.weights(chan.block_start(b), chan.N)
+                block, info = fill_lines(block, w_gate, w_stretch, reader.fs, gating)
+                del w_gate, w_stretch
+                n_filled += info["bins"] > 0
+                max_bins = max(max_bins, info["bins"])
             X = sfft.rfft(block)
             del block
             for i in chunk.bands:
@@ -254,7 +275,7 @@ def _task_channelize(chunk: _Chunk, blocks: Sequence[int]) -> int:
         for arr in out.values():
             arr.flush()
         del out
-    return len(blocks)
+    return n_data, n_filled, max_bins
 
 
 def _near(times: npt.NDArray[np.float64], lo: npt.NDArray[np.float64], hi: npt.NDArray[np.float64],
@@ -278,10 +299,12 @@ def _task_finalize(i: int, B: Fraction, row: int, data_path: str) -> dict[str, A
     fs = band.fs
     n0, n1 = _G["ranges"][B]
     data = np.array(np.load(data_path, mmap_mode="r")[row], dtype=np.float64)
-    win_path, mask_path = _G["windows"][B]
+    win_path, mask_path, gap_path = _G["windows"][B]
     window = np.load(win_path).copy()
     mask = np.load(mask_path).copy()
-    data[window == 0] = 0.0
+    # exact zeros where there is no data. With the line fill, samples inside a gate keep the
+    # narrowband content of the strong lines (ISSUES.md R1), so only the gaps between stretches are zeroed.
+    data[np.load(gap_path) if gap_path else (window == 0)] = 0.0
     guard = _G["guard"][i]
     kw = dict(fmin=float(band.fmin), band=float(band.band), epoch=cfg.epoch, n0=n0, guard=guard, params=cfg.noise)
     nv, xv, scale, passes = veto_band(data, window, mask, epoch=cfg.epoch, n0=n0, fs=float(fs),
@@ -305,8 +328,10 @@ def _task_finalize(i: int, B: Fraction, row: int, data_path: str) -> dict[str, A
     usable = band.usable
     d_lo = (float(band.fmin) + guard) / (1 - DOPPLER_MAX)
     d_hi = (float(band.fmax) - guard) / (1 + DOPPLER_MAX)
+    common = _G["common_attrs"]
     attrs = {
-        **_G["common_attrs"],
+        **common,
+        "config": {**common["config"], "bands": [band.to_list()]},
         "fmin_exact": str(band.fmin),
         "band_exact": str(band.band),
         "guard_hz": guard,
@@ -318,6 +343,7 @@ def _task_finalize(i: int, B: Fraction, row: int, data_path: str) -> dict[str, A
         "variance_ratio": noise.variance_ratio,
         "n_noise_segments": noise.n_segments_used,
         "n_lines": int(noise.lines["freq"].size),
+        "n_broad_lines": int(noise.broad_lines["freq_lo"].size),
         "n_vetoes": int(v_a.size),
         "vetoed_seconds": float(np.sum(v_b - v_a) / fs),
         "n_excess_vetoes": int(x_a.size),
@@ -346,6 +372,7 @@ def _task_finalize(i: int, B: Fraction, row: int, data_path: str) -> dict[str, A
             "noise_segments": noise.segments,
             "spectrum": noise.spectrum,
             "lines": noise.lines,
+            "broad_lines": noise.broad_lines,
             "vetoes": {
                 "gps_start": cfg.epoch + (n0 + v_a) / float(fs),
                 "gps_end": cfg.epoch + (n0 + v_b) / float(fs),
@@ -372,15 +399,28 @@ def _task_finalize(i: int, B: Fraction, row: int, data_path: str) -> dict[str, A
 # ---------------------------------------------------------------------------
 # Driver
 # ---------------------------------------------------------------------------
+def _scratch_dtype(cfg: PipelineConfig) -> type[np.floating]:
+    return np.float32 if cfg.work_dtype == "float32" else np.float64
+
+
 def _chunks(cfg: PipelineConfig, todo: Sequence[int], ranges: dict[Fraction, tuple[int, int]],
             work: Path) -> list[_Chunk]:
-    """Split bands (sorted by frequency) into chunks of at most ``chunk_gb`` of output."""
-    limit = cfg.chunk_gb * 1e9
+    """Split bands (sorted by frequency) into chunks of at most ``chunk_gb`` of scratch output.
+
+    Every chunk is one more pass over all the conditioned strain (read, gate,
+    FFT each block), so the fewer the better (ISSUES.md R3). With
+    ``chunk_gb = None`` a chunk may take half of the free space of the scratch
+    disk.
+    """
+    itemsize = np.dtype(_scratch_dtype(cfg)).itemsize
+    total = float(sum(itemsize * (ranges[cfg.bands[i].band][1] - ranges[cfg.bands[i].band][0]) for i in todo))
+    free = float(shutil.disk_usage(work).free)
+    limit = 0.5 * free if cfg.chunk_gb is None else cfg.chunk_gb * 1e9
     groups: list[list[int]] = []
     size = 0.0
     for i in sorted(todo, key=lambda k: cfg.bands[k].fmin):
         B = cfg.bands[i].band
-        nb = 8.0 * (ranges[B][1] - ranges[B][0])
+        nb = float(itemsize * (ranges[B][1] - ranges[B][0]))
         if groups and size + nb <= limit:
             groups[-1].append(i)
             size += nb
@@ -397,6 +437,12 @@ def _chunks(cfg: PipelineConfig, todo: Sequence[int], ranges: dict[Fraction, tup
             path = work / f"chunk{c:04d}_B{float(B):.6f}.npy"
             files[B] = str(path)
         out.append(_Chunk(tuple(g), {B: tuple(v) for B, v in rows.items()}, files, dict(ranges)))
+    logger.info("channelizer scratch: %.1f GB for %d bands in %d pass(es) over the strain (%.0f GB free in %s)",
+                total / 1e9, len(todo), len(out), free / 1e9, work)
+    if len(out) > 4:
+        logger.warning("%d passes over the strain: each one reads and transforms all of it again; a scratch "
+                       "disk with %.0f GB free (work_dir), a larger chunk_gb or work_dtype='float32' would "
+                       "need fewer", len(out), 2 * total / 1e9)
     return out
 
 
@@ -586,8 +632,12 @@ def run_pipeline(cfg: PipelineConfig) -> list[Path]:
                     len(stretches), live_seconds, len(gates), t_cond)
 
         # -- common metadata ---------------------------------------------------
+        # each product stores its own band, not the whole list (566 kB x 9,137 products; ISSUES.md R4)
+        band_list = [b.to_list() for b in cfg.bands]
         common_attrs = {
-            "config": cfg.to_dict(),
+            "config": {**cfg.to_dict(), "bands": []},
+            "n_bands_in_run": len(cfg.bands),
+            "bands_sha256": hashlib.sha256(json.dumps(band_list).encode()).hexdigest(),
             "dq_flags": list(cfg.dq_flags),
             "strain_channel": ",".join(sorted({c for rd in run_data for c in rd.strain_channels})),
             "span_gps_start": span_lo,
@@ -635,7 +685,7 @@ def run_pipeline(cfg: PipelineConfig) -> list[Path]:
 
         # -- 5. windows (once per bandwidth) --------------------------------------
         ranges: dict[Fraction, tuple[int, int]] = {}
-        windows: dict[Fraction, tuple[str, str]] = {}
+        windows: dict[Fraction, tuple[str, str, str]] = {}
         for i in todo:
             B = cfg.bands[i].band
             if B in ranges:
@@ -646,7 +696,12 @@ def run_pipeline(cfg: PipelineConfig) -> list[Path]:
             wp, mp_ = work / f"window_B{float(B):.6f}.npy", work / f"mask_B{float(B):.6f}.npy"
             np.save(wp, w)
             np.save(mp_, m)
-            windows[B] = (str(wp), str(mp_))
+            gp = ""
+            if p.line_fill and p.detect and gates:
+                ws, _ = output_window(stretches, [], p, epoch=cfg.epoch, fs_out=float(2 * B), n0=n0, n=n1 - n0)
+                gp = str(work / f"gap_B{float(B):.6f}.npy")
+                np.save(gp, ws == 0)
+            windows[B] = (str(wp), str(mp_), gp)
         tap, edge = p.gate_taper, p.edge_taper
         e_starts = np.array([a for a, _ in stretches], dtype=np.float64)
         e_stops = np.array([b for _, b in stretches], dtype=np.float64)
@@ -676,11 +731,15 @@ def run_pipeline(cfg: PipelineConfig) -> list[Path]:
                 t0 = time.perf_counter()
                 for B, path in chunk.files.items():
                     n0, n1 = ranges[B]
-                    arr = np.lib.format.open_memmap(path, mode="w+", dtype=np.float64,
+                    arr = np.lib.format.open_memmap(path, mode="w+", dtype=_scratch_dtype(cfg),
                                                     shape=(len(chunk.rows[B]), n1 - n0))
                     del arr
-                _map(ex, _task_channelize, [(chunk, g) for g in block_groups if g])
+                done = _map(ex, _task_channelize, [(chunk, g) for g in block_groups if g])
                 t1 = time.perf_counter()
+                if c == 0 and p.line_fill and p.detect:
+                    logger.info("line fill: strong lines kept through the gates in %d of %d blocks "
+                                "(up to %d spectrum bins)", sum(d[1] for d in done), sum(d[0] for d in done),
+                                max((d[2] for d in done), default=0))
                 jobs = [(i, B, r, chunk.files[B]) for B, idx in chunk.rows.items() for r, i in enumerate(idx)]
                 summaries.extend(_map(ex, _task_finalize, jobs))
                 for path in chunk.files.values():
