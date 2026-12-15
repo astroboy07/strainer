@@ -42,8 +42,8 @@ recovered with amplitude 1.000 +- 0.01 through the gates.
 from __future__ import annotations
 
 import dataclasses
-import logging
 import math
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -83,8 +83,6 @@ __all__ = [
     "warmup_broadband",
     "whitening_filter",
 ]
-
-logger = logging.getLogger(__name__)
 
 _ROBUST_SIGMA = 1.482602218505602  # 1 / Phi^-1(3/4): sigma of a Gaussian from median |x|
 
@@ -143,16 +141,6 @@ def _any_lt_one_kernel(w: npt.NDArray[np.floating]) -> bool:
 
 
 @numba.njit(nogil=True, cache=True)
-def _max_abs_kernel(x: npt.NDArray[np.float64]) -> float:
-    m = 0.0
-    for i in range(x.shape[0]):
-        v = abs(x[i])
-        if v > m:
-            m = v
-    return m
-
-
-@numba.njit(nogil=True, cache=True)
 def _taper_to_f64_kernel(
     x: npt.NDArray[np.float64],
     ramp: npt.NDArray[np.float64],
@@ -169,49 +157,10 @@ def _taper_to_f64_kernel(
 
 
 @numba.njit(nogil=True, cache=True)
-def _quickselect_f64(arr: npt.NDArray[np.float64], k: int, length: int) -> float:
-    """In-place Hoare/Floyd-style quickselect returning ``arr[k]`` on ``arr[:length]``."""
-    lo = 0
-    hi = length - 1
-    while lo < hi:
-        mid = (lo + hi) >> 1
-        # Median-of-three pivot
-        if arr[mid] < arr[lo]:
-            arr[lo], arr[mid] = arr[mid], arr[lo]
-        if arr[hi] < arr[lo]:
-            arr[lo], arr[hi] = arr[hi], arr[lo]
-        if arr[mid] < arr[hi]:
-            arr[mid], arr[hi] = arr[hi], arr[mid]
-        pivot = arr[hi]
-        i = lo
-        j = hi - 1
-        while True:
-            while i <= j and arr[i] < pivot:
-                i += 1
-            while j >= i and arr[j] > pivot:
-                j -= 1
-            if i >= j:
-                break
-            arr[i], arr[j] = arr[j], arr[i]
-            i += 1
-            j -= 1
-        arr[i], arr[hi] = arr[hi], arr[i]
-        if i == k:
-            return arr[k]
-        if i < k:
-            lo = i + 1
-        else:
-            hi = i - 1
-    return arr[k]
-
-
-@numba.njit(nogil=True, cache=True)
 def _abs2_c128_kernel(X: npt.NDArray[np.complex128], P: npt.NDArray[np.float64]) -> None:
     for i in range(X.shape[0]):
         z = X[i]
-        zr = z.real
-        zi = z.imag
-        P[i] = zr * zr + zi * zi
+        P[i] = z.real * z.real + z.imag * z.imag
 
 
 @numba.njit(nogil=True, cache=True)
@@ -234,28 +183,18 @@ def _norm_and_find_bins_f64_kernel(
     for c in range(nfull):
         fl = floors[c]
         base = c * chunk
+        end = m if c == nfull - 1 else base + chunk
         if fl > 0.0 and math.isfinite(fl):
-            for k in range(chunk):
-                v = P[base + k] / fl
-                P[base + k] = v if math.isfinite(v) else 0.0
+            for idx in range(base, end):
+                v = P[idx] / fl
+                P[idx] = v if math.isfinite(v) else 0.0
         else:
-            for k in range(chunk):
-                P[base + k] = 0.0
+            for idx in range(base, end):
+                P[idx] = 0.0
 
-    fl_last = floors[nfull - 1]
-    if fl_last > 0.0 and math.isfinite(fl_last):
-        for idx in range(nfull * chunk, m):
-            v = P[idx] / fl_last
-            P[idx] = v if math.isfinite(v) else 0.0
-    else:
-        for idx in range(nfull * chunk, m):
-            P[idx] = 0.0
-
-    lo_clamp = min(max(0, i_lo), m)
-    for idx in range(0, lo_clamp):
+    for idx in range(0, min(max(0, i_lo), m)):
         P[idx] = 0.0
-    hi_clamp = min(max(0, i_hi), m)
-    for idx in range(hi_clamp, m):
+    for idx in range(min(max(0, i_hi), m), m):
         P[idx] = 0.0
 
     ci = cand_idx_buf
@@ -271,8 +210,8 @@ def _norm_and_find_bins_f64_kernel(
         t1 = min(m, t0 + TILE)
         p_lo = t0 - d
         p_hi = t1 + d
+        n_span = p_hi - p_lo
         if p_lo >= 0 and p_hi <= m:
-            n_span = p_hi - p_lo
             tot = 0.0
             for k in range(n_span):
                 tot += P[p_lo + k]
@@ -284,7 +223,6 @@ def _norm_and_find_bins_f64_kernel(
                 acc += P[p_lo + k]
                 cs[k + 1] = acc
         else:
-            n_span = p_hi - p_lo
             acc = 0.0
             cs[0] = 0.0
             for k in range(n_span):
@@ -364,13 +302,11 @@ def _extract_scaled_x0_to_c64_kernel(
             max_c = ai
     if not (max_c > 0.0 and math.isfinite(max_c)):
         return 0.0
-    # Scale so max |X32| == n_time (~2.95e7), making time-domain irfft(X32) O(1.0)!
     scale_L = max_c / float(n_time)
     inv_scale_L = float(n_time) / max_c
     for j in range(k):
         z = X64[keep_idx[j]]
-        z32 = np.complex64(complex(np.float32(z.real * inv_scale_L), np.float32(z.imag * inv_scale_L)))
-        x0_kept_32[j] = z32
+        x0_kept_32[j] = np.complex64(complex(np.float32(z.real * inv_scale_L), np.float32(z.imag * inv_scale_L)))
     X32_out[:] = np.complex64(0.0)
     for j in range(k):
         X32_out[keep_idx[j]] = x0_kept_32[j]
@@ -384,18 +320,15 @@ def _pg_hole_taper_kernel(
     ramp: npt.NDArray[np.float32],
     buf_t: npt.NDArray[np.float32],
 ) -> None:
-    """In-place ``buf_t[i] *= c[i] * (1 - w_gate[i] * w_stretch[i])`` (avoids re-reading 236 MB *x*!)."""
+    """In-place ``buf_t[i] *= c[i] * (1 - w_gate[i] * w_stretch[i])``."""
     n = buf_t.shape[0]
     m = ramp.shape[0]
     for i in range(m):
-        hole = np.float32(1.0) - np.float32(w_gate[i]) * np.float32(w_stretch[i])
-        buf_t[i] = ramp[i] * hole * buf_t[i]
+        buf_t[i] = ramp[i] * (np.float32(1.0) - np.float32(w_gate[i]) * np.float32(w_stretch[i])) * buf_t[i]
     for i in range(m, n - m):
-        hole = np.float32(1.0) - np.float32(w_gate[i]) * np.float32(w_stretch[i])
-        buf_t[i] = hole * buf_t[i]
+        buf_t[i] = (np.float32(1.0) - np.float32(w_gate[i]) * np.float32(w_stretch[i])) * buf_t[i]
     for i in range(n - m, n):
-        hole = np.float32(1.0) - np.float32(w_gate[i]) * np.float32(w_stretch[i])
-        buf_t[i] = ramp[n - 1 - i] * hole * buf_t[i]
+        buf_t[i] = ramp[n - 1 - i] * (np.float32(1.0) - np.float32(w_gate[i]) * np.float32(w_stretch[i])) * buf_t[i]
 
 
 @numba.njit(nogil=True, cache=True)
@@ -421,8 +354,7 @@ def _blend_filled_lines_inplace_kernel(
     L_scaled: npt.NDArray[np.float32],
     scale: float,
 ) -> None:
-    n = y.shape[0]
-    for i in range(n):
+    for i in range(y.shape[0]):
         wg = float(w_gate[i])
         if wg < 1.0:
             y[i] += (1.0 - wg) * float(w_stretch[i]) * (scale * float(L_scaled[i]))
@@ -440,9 +372,7 @@ def _collect_abs_slices_kernel(
     out = np.empty(total, dtype=np.float64)
     pos = 0
     for k in range(starts.shape[0]):
-        a = starts[k]
-        b = stops[k]
-        for i in range(a, b):
+        for i in range(starts[k], stops[k]):
             out[pos] = abs(hw[i])
             pos += 1
     return out
@@ -459,18 +389,14 @@ def _threshold_allowed_kernel(
     raw_thr = lo_thr / inv_sigma
     count = 0
     for k in range(starts.shape[0]):
-        a = starts[k]
-        b = stops[k]
-        for i in range(a, b):
+        for i in range(starts[k], stops[k]):
             if abs(hw[i]) > raw_thr:
                 count += 1
     idx = np.empty(count, dtype=np.int64)
     vals = np.empty(count, dtype=np.float64)
     pos = 0
     for k in range(starts.shape[0]):
-        a = starts[k]
-        b = stops[k]
-        for i in range(a, b):
+        for i in range(starts[k], stops[k]):
             v = abs(hw[i])
             if v > raw_thr:
                 idx[pos] = i
@@ -483,16 +409,15 @@ def warmup_broadband() -> None:
     """Pre-compile and disk-cache all Numba kernels in :mod:`strainer.conditioning`."""
     x64 = np.ones(64, dtype=np.float64)
     x64[0] = 2.0
+    x32 = np.ones(64, dtype=np.float32)
     g1 = np.ones(4, dtype=np.bool_)
     _check_strain_1hz_kernel(x64, g1, 16)
-    x32 = np.ones(64, dtype=np.float32)
     _check_strain_1hz_kernel(x32, g1, 16)
 
     w32 = np.ones(64, dtype=np.float32)
     w64 = np.ones(64, dtype=np.float64)
     _any_lt_one_kernel(w32)
     _any_lt_one_kernel(w64)
-    _max_abs_kernel(x64)
 
     ramp64 = np.linspace(0.1, 0.9, 8, dtype=np.float64)
     ramp32 = ramp64.astype(np.float32)
@@ -558,15 +483,7 @@ class GateParams:
     # run's median PSD, so a file full of glitches (a "storm") is still
     # whitened by quiet-time noise and its glitches stand out (ISSUES.md A12).
     ref_psd: bool = True
-    # Keep strong lines through the gates (ISSUES.md R1). A gate removes a line
-    # for ~10 s, which spreads its power over about +-0.25 Hz; for a line 1e6
-    # times the floor that raises the noise of its band several times. Per
-    # channelizer block, the narrowband content around every strong line is
-    # interpolated across the gates from the data around them and put back;
-    # only the rest is gated. A line is strong where the block periodogram,
-    # summed over +- line_fill_halfwidth Hz, exceeds line_fill_min_ratio times
-    # the floor of one bin: 3000 in a 7200 s block is a line with the power of
-    # 0.42 Hz of noise, which the gates would spread as ~1 % of the floor.
+    # Keep strong lines through the gates (ISSUES.md R1).
     line_fill: bool = True
     line_fill_min_ratio: float = 3e3
     line_fill_halfwidth: float = 0.005  # Hz
@@ -653,6 +570,32 @@ def design_highpass(p: GateParams, fs: int) -> npt.NDArray[np.float64] | None:
     )
 
 
+def _odd_reflect_convolve(
+    read: Callable[[int, int], npt.NDArray[np.floating]],
+    n: int,
+    i: int,
+    j: int,
+    taps: npt.NDArray[np.float64],
+    seg: npt.NDArray[np.float64],
+    lo: int,
+    hi: int,
+) -> npt.NDArray[np.float64]:
+    """Centred ``oaconvolve(..., mode='valid')`` on ``[i, j)`` with odd-reflection stretch ends."""
+    half = (len(taps) - 1) // 2
+    parts: list[npt.NDArray[np.float64]] = []
+    if i - half < 0:  # odd reflection about x[0]
+        k = half - i
+        first = seg if (lo == 0 and seg.size > k) else np.asarray(read(0, k + 1), dtype=np.float64)
+        parts.append(2.0 * first[0] - first[k:0:-1])
+    parts.append(seg)
+    if j + half > n:  # odd reflection about x[n-1]
+        k = j + half - n
+        last = seg if (hi == n and seg.size > k) else np.asarray(read(n - k - 1, n), dtype=np.float64)
+        parts.append(2.0 * last[-1] - last[-2 : -k - 2 : -1])
+    xp = np.concatenate(parts) if len(parts) > 1 else seg
+    return np.asarray(signal.oaconvolve(xp, taps, mode="valid"), dtype=np.float64)
+
+
 def highpass_zero_phase(
     read: Callable[[int, int], npt.NDArray[np.floating]],  # read(i0, i1) -> samples [i0, i1) of the stretch
     n: int,
@@ -676,19 +619,7 @@ def highpass_zero_phase(
             j = min(n, i + chunk)
             lo, hi = max(0, i - half), min(n, j + half)
             seg = np.asarray(read(lo, hi), dtype=np.float64)
-            parts = []
-            if i - half < 0:  # odd reflection about x[0]
-                k = half - i
-                x0 = seg[0] if lo == 0 else read(0, 1)[0]
-                first = seg if lo == 0 else read(0, k + 1)
-                parts.append(2.0 * x0 - first[k:0:-1])
-            parts.append(seg)
-            if j + half > n:  # odd reflection about x[n-1]
-                k = j + half - n
-                last = seg if hi == n else read(n - k - 1, n)
-                parts.append(2.0 * last[-1] - last[-2 : -k - 2 : -1])
-            xp = np.concatenate(parts) if len(parts) > 1 else seg
-            out[i:j] = signal.oaconvolve(xp, taps, mode="valid")
+            out[i:j] = _odd_reflect_convolve(read, n, i, j, taps, seg, lo, hi)
 
 
 def edge_ramp(m: int) -> npt.NDArray[np.float64]:
@@ -788,7 +719,6 @@ def block_psd(
             sxx[:, 1:-1] *= 2.0
     elif sxx.shape[1] > 1:
         sxx[:, 1:] *= 2.0
-    # In-place partition along axis=0 avoids full sort over n_cols segments
     mid = n_cols // 2
     if n_cols % 2 == 1:
         sxx_part = np.partition(sxx, mid, axis=0)
@@ -908,9 +838,7 @@ def detect_gates(
     clusters: list[tuple[int, int, int, float]] = []
     if len(idx):
         split = np.flatnonzero(np.diff(idx) > p.cluster_window * fs) + 1
-        idx_grps = np.split(idx, split)
-        val_grps = np.split(vals, split)
-        for grp, vgrp in zip(idx_grps, val_grps):
+        for grp, vgrp in zip(np.split(idx, split), np.split(vals, split)):
             rel_k = int(np.argmax(vgrp))
             pk = float(vgrp[rel_k])
             if pk > p.threshold:
@@ -1029,8 +957,8 @@ def check_strain(path: str | Path, good_1hz: npt.NDArray[np.bool_], fs: int) -> 
 
 def check_run_stretches(
     run: RunData, stretches_s: Sequence[tuple[int, int]]
-) -> dict[str, list[int]]:
-    """Check 1-Hz strain quality on ``[start_s, stop_s)`` run-offset stretches (e.g. dropped short blips)."""
+) -> tuple[list[int], list[int]]:
+    """Check 1-Hz strain quality on ``[start_s, stop_s)`` run-offset stretches, returning sorted ``(nf_gps, cs_gps)``."""
     fs = run.fs
     nf_gps: list[int] = []
     cs_gps: list[int] = []
@@ -1040,8 +968,7 @@ def check_run_stretches(
         g = run.good[a_s:b_s]
         if not g.any():
             continue
-        x = run.read(a_s * fs, b_s * fs)
-        res = check_strain_array(x, g, fs)
+        res = check_strain_array(run.read(a_s * fs, b_s * fs), g, fs)
         base_gps = run.gps_start + a_s
         if res["nonfinite"].size:
             nf_gps.extend((base_gps + res["nonfinite"]).tolist())
@@ -1049,7 +976,7 @@ def check_run_stretches(
             cs_gps.extend((base_gps + res["constant"]).tolist())
     nf_gps.sort()
     cs_gps.sort()
-    return {"nonfinite": nf_gps, "constant": cs_gps}
+    return nf_gps, cs_gps
 
 
 @dataclass
@@ -1062,8 +989,6 @@ class ConditionedRun:
     stretches: list[tuple[int, int]]  # GPS seconds [start, stop)
     dropped: list[tuple[int, int]]  # DQ-good stretches shorter than min_stretch
     files: list[RawFile]
-    nonfinite_seconds: list[int] = field(default_factory=list)
-    constant_seconds: list[int] = field(default_factory=list)
     _gps_end: int | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -1085,7 +1010,7 @@ class ConditionedRun:
 
 def condition_stretch_chunk(
     run: RunData,
-    out_path: str | Path,
+    out: npt.NDArray[np.floating],
     a_s: int,
     b_s: int,
     i0: int,
@@ -1093,109 +1018,87 @@ def condition_stretch_chunk(
     taps: npt.NDArray[np.float64] | None,
     edge_taper: float,
     *,
-    verify_strain: bool = True,
-    raise_on_bad: bool = False,
-    out_array: npt.NDArray[np.floating] | None = None,
-) -> dict[str, list[int]]:
-    """Condition sample slice ``[i0, i1)`` of stretch ``[a_s, b_s)`` into *out_path* in one HDF5 read pass.
+    verify_strain: bool = False,
+    abort_on_bad: bool = False,
+) -> tuple[list[int], list[int]]:
+    """Condition sample slice ``[i0, i1)`` of stretch ``[a_s, b_s)`` into *out* in one HDF5 read pass.
 
-    Checks all interior whole seconds ``[i0 // fs, i1 // fs)`` identically to :func:`check_strain`
-    when *verify_strain* is True, returning ``{"nonfinite": [...], "constant": [...]}`` (sorted GPS seconds).
+    Applies high-pass filtering (if *taps* is given) and edge tapering in RAM after
+    rounding to ``out.dtype`` so chunked and unchunked outputs are bit-identical.
+    When *verify_strain* is True, checks every whole second in ``[i0, i1)`` via
+    :func:`check_strain_array` and returns sorted ``(nf_gps, cs_gps)``. With
+    *abort_on_bad* also True, skips filtering dirty sub-chunks while still collecting
+    all bad seconds across ``[i0, i1)``.
     """
     fs = run.fs
     a = a_s * fs
-    b = b_s * fs
-    n = b - a
+    n = (b_s - a_s) * fs
     if i1 <= i0 or n <= 0:
-        return {"nonfinite": [], "constant": []}
+        return [], []
 
     half = 0 if taps is None else (len(taps) - 1) // 2
     if taps is not None and n <= half:
         raise ValueError(f"stretch of {n} samples is shorter than the filter half-length {half}")
 
-    out = out_array if out_array is not None else np.load(out_path, mmap_mode="r+")
     mm = min(int(round(edge_taper * fs)), n // 2)
     step = max(fs, ((1 << 23) // fs) * fs)
     nf_gps: list[int] = []
     cs_gps: list[int] = []
 
+    def read_stretch(r0: int, r1: int) -> npt.NDArray[np.float64]:
+        x = np.asarray(run.read(a + r0, a + r1), dtype=np.float64)
+        if not verify_strain and not np.all(np.isfinite(x)):
+            bad = int(np.flatnonzero(~np.isfinite(x))[0]) + a + r0
+            raise ValueError(f"non-finite strain in a DQ-good second, GPS {run.gps_start + bad // fs}")
+        return x
+
     with _fft.fast_fft_backend(1):
         for s_i in range(i0, i1, step):
             s_j = min(i1, s_i + step)
-            lo = max(0, s_i - half)
-            hi = min(n, s_j + half)
-            seg = np.asarray(run.read(a + lo, a + hi), dtype=np.float64)
+            dirty = abort_on_bad and bool(nf_gps or cs_gps)
+            lo = s_i if dirty else max(0, s_i - half)
+            hi = s_j if dirty else min(n, s_j + half)
+            seg = read_stretch(lo, hi)
 
             if verify_strain:
                 sec0 = (s_i + fs - 1) // fs
                 sec1 = s_j // fs
                 if sec1 > sec0:
-                    sub_x = seg[sec0 * fs - lo : sec1 * fs - lo]
-                    sub_g = run.good[a_s + sec0 : a_s + sec1]
-                    chk = check_strain_array(sub_x, sub_g, fs)
+                    chk = check_strain_array(
+                        seg[sec0 * fs - lo : sec1 * fs - lo],
+                        run.good[a_s + sec0 : a_s + sec1],
+                        fs,
+                    )
                     base_gps = run.gps_start + a_s + sec0
                     if chk["nonfinite"].size:
                         nf_gps.extend((base_gps + chk["nonfinite"]).tolist())
                     if chk["constant"].size:
                         cs_gps.extend((base_gps + chk["constant"]).tolist())
-                if raise_on_bad and (nf_gps or cs_gps):
-                    bad_all = sorted(nf_gps + cs_gps)
-                    raise ValueError(
-                        f"{len(nf_gps)} DQ-good second(s) with NaN/inf strain and {len(cs_gps)} with constant "
-                        f"strain, e.g. GPS {bad_all[:5]}; pass bad_strain='drop' to treat them as DQ-bad"
-                    )
-                if nf_gps:
-                    # Avoid wasting oaconvolve on non-finite data when caller will raise or re-condition
+                if abort_on_bad and (nf_gps or cs_gps):
                     continue
+
+            y = seg[s_i - lo : s_j - lo] if taps is None else _odd_reflect_convolve(read_stretch, n, s_i, s_j, taps, seg, lo, hi)
+            need_l = mm > 0 and s_i < mm
+            need_r = mm > 0 and s_j > n - mm
+            if need_l or need_r:
+                yd = y.astype(out.dtype, copy=True)
+                r = edge_ramp(mm)
+                if need_l:
+                    end_r = min(s_j, mm)
+                    yd[: end_r - s_i] = (yd[: end_r - s_i] * r[s_i:end_r]).astype(out.dtype, copy=False)
+                if need_r:
+                    fall_start = n - mm
+                    beg_f = max(s_i, fall_start)
+                    yd[beg_f - s_i : s_j - s_i] = (
+                        yd[beg_f - s_i : s_j - s_i] * r[::-1][beg_f - fall_start : s_j - fall_start]
+                    ).astype(out.dtype, copy=False)
+                out[a + s_i : a + s_j] = yd
             else:
-                if not np.all(np.isfinite(seg)):
-                    bad = int(np.flatnonzero(~np.isfinite(seg))[0]) + a + lo
-                    raise ValueError(
-                        f"non-finite strain in a DQ-good second, GPS {run.gps_start + bad // fs}"
-                    )
+                out[a + s_i : a + s_j] = y
 
-            if taps is None:
-                out[a + s_i : a + s_j] = seg[s_i - lo : s_j - lo]
-            else:
-                parts = []
-                if s_i - half < 0:
-                    k = half - s_i
-                    first = seg if lo == 0 else np.asarray(run.read(a, a + k + 1), dtype=np.float64)
-                    if not verify_strain and not np.all(np.isfinite(first)):
-                        bad = int(np.flatnonzero(~np.isfinite(first))[0]) + a
-                        raise ValueError(f"non-finite strain in a DQ-good second, GPS {run.gps_start + bad // fs}")
-                    parts.append(2.0 * first[0] - first[k:0:-1])
-                parts.append(seg)
-                if s_j + half > n:
-                    k = s_j + half - n
-                    last = seg if hi == n else np.asarray(run.read(b - k - 1, b), dtype=np.float64)
-                    if not verify_strain and not np.all(np.isfinite(last)):
-                        bad = int(np.flatnonzero(~np.isfinite(last))[0]) + b - k - 1
-                        raise ValueError(f"non-finite strain in a DQ-good second, GPS {run.gps_start + bad // fs}")
-                    parts.append(2.0 * last[-1] - last[-2 : -k - 2 : -1])
-                xp = np.concatenate(parts) if len(parts) > 1 else seg
-                out[a + s_i : a + s_j] = signal.oaconvolve(xp, taps, mode="valid")
-
-            # Apply edge taper on any overlap with [0, mm) and [n - mm, n) AFTER writing to out.dtype
-            # so float32 and float64 rounding match unchunked condition_run bit-for-bit.
-            if mm > 0:
-                ov_l0, ov_l1 = max(0, s_i), min(mm, s_j)
-                ov_r0, ov_r1 = max(n - mm, s_i), min(n, s_j)
-                if ov_l1 > ov_l0 or ov_r1 > ov_r0:
-                    r = edge_ramp(mm)
-                    if ov_l1 > ov_l0:
-                        out[a + ov_l0 : a + ov_l1] = out[a + ov_l0 : a + ov_l1] * r[ov_l0:ov_l1]
-                    if ov_r1 > ov_r0:
-                        r_rev = r[::-1]
-                        out[a + ov_r0 : a + ov_r1] = (
-                            out[a + ov_r0 : a + ov_r1] * r_rev[ov_r0 - (n - mm) : ov_r1 - (n - mm)]
-                        )
-
-    if out_array is None:
-        out.flush()  # type: ignore[attr-defined]
     nf_gps.sort()
     cs_gps.sort()
-    return {"nonfinite": nf_gps, "constant": cs_gps}
+    return nf_gps, cs_gps
 
 
 def condition_run(
@@ -1204,8 +1107,6 @@ def condition_run(
     out_path: str | Path,
     *,
     dtype: npt.DTypeLike = np.float64,
-    verify_strain: bool = False,
-    bad_strain: Literal["raise", "drop", "record"] = "raise",
 ) -> ConditionedRun:
     """Write the high-passed, edge-tapered strain of *run* to an ``.npy`` file.
 
@@ -1213,16 +1114,10 @@ def condition_run(
     the scratch space; its rounding, 6e-8 of the broadband rms, is ~1e-12 of
     the in-band noise power).
 
-    When *verify_strain* is True, fuses Stage 2 :func:`check_strain` into the
-    single HDF5 read pass (checking all ``run.good`` seconds for non-finite or
-    constant 1-Hz strain without reading HDF5 twice).
-
     Raises
     ------
     ValueError
-        If a DQ-good sample is NaN or infinite (ISSUES.md E5), or if
-        ``verify_strain=True`` and ``bad_strain == "raise"`` encounters
-        non-finite or constant DQ-good seconds.
+        If a DQ-good sample is NaN or infinite (ISSUES.md E5).
     """
     fs = run.fs
     taps = design_highpass(p, fs)
@@ -1231,73 +1126,10 @@ def condition_run(
     out = np.lib.format.open_memmap(out_path, mode="w+", dtype=dtype, shape=(run.n_samples,))
     kept = good_stretches(run.good, p.min_stretch)
     kept_set = set(kept)
-    every = good_stretches(run.good)
-    dropped = [s for s in every if s not in kept_set]
-
-    nf_gps: list[int] = []
-    cs_gps: list[int] = []
-
-    if verify_strain and dropped:
-        chk_drop = check_run_stretches(run, dropped)
-        nf_gps.extend(chk_drop["nonfinite"])
-        cs_gps.extend(chk_drop["constant"])
+    dropped = [s for s in good_stretches(run.good) if s not in kept_set]
 
     for a_s, b_s in kept:
-        n = (b_s - a_s) * fs
-        chk = condition_stretch_chunk(
-            run,
-            out_path,
-            a_s,
-            b_s,
-            0,
-            n,
-            taps,
-            p.edge_taper,
-            verify_strain=verify_strain,
-            raise_on_bad=False,
-            out_array=out,
-        )
-        if verify_strain:
-            nf_gps.extend(chk["nonfinite"])
-            cs_gps.extend(chk["constant"])
-
-    nf_gps.sort()
-    cs_gps.sort()
-
-    if verify_strain and (nf_gps or cs_gps):
-        if bad_strain == "raise":
-            out.flush()
-            del out
-            bad_all = sorted(nf_gps + cs_gps)
-            raise ValueError(
-                f"{len(nf_gps)} DQ-good second(s) with NaN/inf strain and {len(cs_gps)} with constant "
-                f"strain, e.g. GPS {bad_all[:5]}; pass bad_strain='drop' to treat them as DQ-bad"
-            )
-        if bad_strain == "drop":
-            for gps in nf_gps:
-                run.good[gps - run.gps_start] = False
-            for gps in cs_gps:
-                run.good[gps - run.gps_start] = False
-            out[:] = 0
-            kept = good_stretches(run.good, p.min_stretch)
-            kept_set = set(kept)
-            every = good_stretches(run.good)
-            dropped = [s for s in every if s not in kept_set]
-            for a_s, b_s in kept:
-                n = (b_s - a_s) * fs
-                condition_stretch_chunk(
-                    run,
-                    out_path,
-                    a_s,
-                    b_s,
-                    0,
-                    n,
-                    taps,
-                    p.edge_taper,
-                    verify_strain=False,
-                    raise_on_bad=True,
-                    out_array=out,
-                )
+        condition_stretch_chunk(run, out, a_s, b_s, 0, (b_s - a_s) * fs, taps, p.edge_taper)
 
     out.flush()
     del out
@@ -1309,8 +1141,6 @@ def condition_run(
         stretches=[(a + to_gps, b + to_gps) for a, b in kept],
         dropped=[(a + to_gps, b + to_gps) for a, b in dropped],
         files=run.files,
-        nonfinite_seconds=nf_gps,
-        constant_seconds=cs_gps,
     )
 
 
@@ -1337,13 +1167,11 @@ def detect_gates_run(
     def block(lo: int, hi: int) -> npt.NDArray[np.float64]:
         return np.asarray(x_all[(lo - g0) * fs : (hi - g0) * fs], dtype=np.float64)
 
-    psds: list[tuple[npt.NDArray[np.float64], int] | None] = []
-    for _, lo, hi, st in defs:
-        psds.append(block_psd(block(lo, hi), st, p, fs) if st else None)
+    psds = [block_psd(block(lo, hi), st, p, fs) if st else None for _, lo, hi, st in defs]
     have = [q[0] for q in psds if q is not None]
-    ref = np.median(np.stack(have), axis=0) if (p.ref_psd and len(have) >= 3) else None
-    # for a file whose stretches are all too short for a PSD of their own (ISSUES.md R6)
+    # Fallback for a file whose stretches are all too short for a PSD of their own (ISSUES.md R6)
     fallback = np.median(np.stack(have), axis=0) if have else None
+    ref = fallback if (p.ref_psd and len(have) >= 3) else None
 
     found: list[tuple[int, int, int, float]] = []  # [start, end) in epoch samples, peak sample, peak
     blocks: list[dict[str, float]] = []
@@ -1418,12 +1246,11 @@ class _LineFillWorkspace:
         self.chunk = chunk
         n_freq = n // 2 + 1
         self.nfull = n_freq // chunk
-        # Initial exact float64 rfft + periodogram buffers; float32 PG buffers alias buf_t64 / buf_p64!
+        # Initial exact float64 rfft + periodogram buffers; float32 PG buffers alias buf_t64 / buf_p64
         self.buf_t64 = np.empty(n, dtype=np.float64)
         self.buf_X64 = np.empty(n_freq, dtype=np.complex128)
         self.buf_p64 = np.empty(n_freq, dtype=np.float64)
         self.scratch2d = np.empty((self.nfull, chunk), dtype=np.float64)
-        # Alias float32 PG time/freq buffers onto buf_t64 and buf_p64 (0 extra RAM!)
         self.buf_t32 = self.buf_t64.view(np.float32)[:n]
         self.buf_X32 = self.buf_p64.view(np.complex64)[:n_freq]
         self.cand_idx = np.empty(65536, dtype=np.int64)
@@ -1437,8 +1264,6 @@ _LF_WS_PID: int = -1
 
 
 def _get_line_fill_workspace(n: int, m: int, chunk: int) -> _LineFillWorkspace:
-    import os
-
     global _LF_WS, _LF_WS_PID
     pid = os.getpid()
     if _LF_WS is None or _LF_WS_PID != pid or _LF_WS.n != n or _LF_WS.m != m or _LF_WS.chunk != chunk:
@@ -1458,11 +1283,9 @@ def fill_lines(
 ) -> tuple[npt.NDArray[np.float64], dict[str, int]]:
     """Put the strong lines back into the gates of one block (ISSUES.md R1).
 
-    Computes the initial tapered ``rfft(c * x)`` and line-bin mask ``M`` in ``float64``
-    (guaranteeing bit-identical kept bins and zero broadband ``15-25`` Hz float32
-    leakage into quiet buckets), then runs the 5 remaining Papoulis-Gerchberg FFTs
-    on the isolated lines ``L`` in ``float32`` via ``X0_kept + rfft(c * hole * L)``
-    using pre-allocated ``ducc0.fft`` buffers, returning ``float64`` ``y``.
+    Computes the initial tapered ``rfft(c * x)`` and line-bin mask in ``float64``,
+    then runs the remaining Papoulis-Gerchberg iterations on the isolated lines in
+    ``float32`` using pre-allocated ``ducc0.fft`` buffers, returning ``float64`` ``y``.
     """
     n = x.size
     info = {"bins": 0}
@@ -1480,7 +1303,7 @@ def fill_lines(
     m = min(int(round(LINE_FILL_RAMP * fs)), n // 4)
     ws = _get_line_fill_workspace(n, m, chunk)
 
-    # 1. Exact float64 tapered rfft + float64 periodogram floor & line-bin mask M
+    # 1. Exact float64 tapered rfft + float64 periodogram floor & line-bin mask
     _taper_to_f64_kernel(x_c, ws.ramp64, ws.buf_t64)
     _fft.rfft(ws.buf_t64, out=ws.buf_X64, workers=1)
     _abs2_c128_kernel(ws.buf_X64, ws.buf_p64)
@@ -1519,7 +1342,7 @@ def fill_lines(
     if scale_L == 0.0:
         return x, info
 
-    # 2. Remaining 5 Papoulis-Gerchberg FFTs on isolated lines L in float32 (aliased buffers, 0 allocs)
+    # 2. Remaining Papoulis-Gerchberg FFTs on isolated lines in float32 (aliased buffers)
     _fft.irfft(ws.buf_X32, n=n, out=ws.buf_t32, workers=1, overwrite_x=True)
 
     wst = np.ascontiguousarray(w_stretch)
@@ -1590,7 +1413,7 @@ class ConditionedStrain:
             m = min(n - a, x.shape[0] - src0)
             if m > 0:
                 out[a : a + m] = x[src0 : src0 + m]
-        # apply each gate only on its own span (a full-length window costs a block-sized array)
+        # Apply each gate only on its own span (a full-length window costs a block-sized array)
         for i0, i1 in self._gates_in(gps_start, n):
             a, b = max(0, i0 - self.taper), min(n, i1 + self.taper)
             out[a:b] *= gate_window(b - a, [(i0 - a, i1 - a)], self.taper)
@@ -1634,17 +1457,17 @@ class ConditionedStrain:
         t1 = gps_start + n / fs
         for r in self._overlapping_runs(gps_start, t1):
             for a_s, b_s in r.stretches:
-                a, b = (a_s - gps_start) * fs, (b_s - gps_start) * fs  # the stretch, in block samples
+                a, b = (a_s - gps_start) * fs, (b_s - gps_start) * fs
                 if b <= 0 or a >= n:
                     continue
                 w_stretch[max(a, 0) : min(b, n)] = 1.0
                 mm = min(self.edge, (b - a) // 2)
                 if mm > 0:
                     ramp = edge_ramp(mm).astype(np.float32)
-                    lo, hi = max(a, 0), min(a + mm, n)  # rising ramp on [a, a + mm)
+                    lo, hi = max(a, 0), min(a + mm, n)
                     if hi > lo:
                         w_stretch[lo:hi] = ramp[lo - a : hi - a]
-                    lo, hi = max(b - mm, 0), min(b, n)  # falling ramp on [b - mm, b)
+                    lo, hi = max(b - mm, 0), min(b, n)
                     if hi > lo:
                         w_stretch[lo:hi] = ramp[::-1][lo - (b - mm) : hi - (b - mm)]
         return w_gate, w_stretch
