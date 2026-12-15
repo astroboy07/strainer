@@ -54,6 +54,23 @@ AMPLITUDE_CONVENTION = (
 )
 
 
+def _mean_sq_1d(arr: npt.NDArray[Any]) -> float:
+    """Mean squared value of *arr* accumulated in float64 without full-array temp copies."""
+    flat = np.ravel(np.asarray(arr))
+    n = flat.size
+    if n == 0:
+        return 0.0
+    step = 65536
+    if n <= step:
+        w = flat.astype(np.float64, copy=False)
+        return float(np.dot(w, w) / n)
+    acc = 0.0
+    for i in range(0, n, step):
+        w = flat[i : i + step].astype(np.float64, copy=False)
+        acc += float(np.dot(w, w))
+    return float(acc / n)
+
+
 def format_freq(f: float) -> str:
     """Shortest exact decimal form of *f* (``100.0 -> "100"``, ``100.68 -> "100.68"``)."""
     return np.format_float_positional(float(f), trim="-")
@@ -104,7 +121,7 @@ class BandProduct:
     @property
     def duty_factor(self) -> float:
         """Mean squared window: the fraction of full-duty signal power kept."""
-        return float(np.mean(self.window.astype(np.float64) ** 2)) if self.window.size else 0.0
+        return _mean_sq_1d(self.window)
 
 
 def _grid_name(f: float) -> str:
@@ -157,6 +174,10 @@ def write_product(product: BandProduct, path: str | Path, *, overwrite: bool = F
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.part")
     try:
+        data_arr = np.asarray(product.data, dtype=np.float64)
+        win_arr = np.asarray(product.window, dtype=np.float32)
+        mask_raw = np.asarray(product.mask)
+        mask_arr = mask_raw.view(np.uint8) if mask_raw.dtype == np.bool_ else mask_raw.astype(np.uint8, copy=False)
         with h5py.File(tmp, "w") as f:
             f.attrs["format_version"] = FORMAT_VERSION
             f.attrs["ifo"] = product.ifo
@@ -168,7 +189,7 @@ def write_product(product: BandProduct, path: str | Path, *, overwrite: bool = F
             f.attrs["epoch"] = product.epoch
             f.attrs["n0"] = product.n0
             f.attrs["gps_start"] = product.gps_start
-            f.attrs["n_samples"] = product.data.size
+            f.attrs["n_samples"] = data_arr.size
             f.attrs["sqrt_sx"] = product.sqrt_sx
             f.attrs["variance"] = product.variance
             f.attrs["duty_factor"] = product.duty_factor
@@ -176,9 +197,9 @@ def write_product(product: BandProduct, path: str | Path, *, overwrite: bool = F
             f.attrs["amplitude_convention"] = AMPLITUDE_CONVENTION
             for key, value in product.attrs.items():
                 f.attrs[key] = _attr_value(value)
-            f.create_dataset("data", data=product.data, compression="gzip", shuffle=True)
-            f.create_dataset("window", data=product.window.astype(np.float32), compression="gzip", shuffle=True)
-            f.create_dataset("mask", data=product.mask.astype(np.uint8), compression="gzip", shuffle=True)
+            f.create_dataset("data", data=data_arr, compression="gzip", compression_opts=1, shuffle=True)
+            f.create_dataset("window", data=win_arr, compression="gzip", compression_opts=1, shuffle=True)
+            f.create_dataset("mask", data=mask_arr, compression="gzip", compression_opts=1, shuffle=True)
             for name, table in product.tables.items():
                 g = f.create_group(name)
                 for col, values in table.items():
@@ -387,7 +408,7 @@ def export_rustyprune(
     window = np.stack([cut(p, p.window, np.float32) for p in products])
     if not np.all(np.isfinite(data)):
         raise ValueError("non-finite values in the exported data")
-    duty = (window.astype(np.float64) ** 2).mean(axis=1)
+    duty = np.array([_mean_sq_1d(row) for row in window], dtype=np.float64)
     for p, d in zip(products, duty):
         if not d > 0:
             raise ValueError(f"{p.ifo} product has no live data in [{tstart}, {tstart + duration})")
