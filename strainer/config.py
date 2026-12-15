@@ -17,8 +17,6 @@ import dataclasses
 import json
 import math
 import warnings
-
-import numpy as np
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -384,7 +382,7 @@ class PipelineConfig:
         if not float(self.gate_context).is_integer():
             raise ValueError(f"gate_context must be whole seconds, got {self.gate_context}")
         self.gate_context = int(self.gate_context)
-        min_ctx = int(np.ceil(max(16.0, 2 * self.gating.white_dur + self.gating.psd_seg)))
+        min_ctx = math.ceil(max(16.0, 2 * self.gating.white_dur + self.gating.psd_seg))
         if self.gate_context < min_ctx:
             raise ValueError(f"gate_context must be at least {min_ctx} s (whitening filter edges), got {self.gate_context}")
         T = self.channelizer.kernel_length + self.channelizer.hop

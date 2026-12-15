@@ -269,23 +269,9 @@ def loaddata(
     # -- Create 1 Hz DQ channel for each DQ and INJ channel
     channel_dict: dict[str, npt.NDArray[np.int32]] = {}
 
-    for i, flag_name in enumerate(shortname_list):
-        # Special check for python 3
-        if isinstance(flag_name, bytes):
-            decoded_flag = flag_name.decode("utf-8")
-        else:
-            decoded_flag = flag_name
-
-        channel_dict[decoded_flag] = (qmask >> i) & 1
-
-    for i, flag_name in enumerate(injname_list):
-        # Special check for python 3
-        if isinstance(flag_name, bytes):
-            decoded_flag = flag_name.decode("utf-8")
-        else:
-            decoded_flag = flag_name
-
-        channel_dict[decoded_flag] = (injmask >> i) & 1
+    for mask, names in ((qmask, shortname_list), (injmask, injname_list)):
+        for i, flag_name in enumerate(names):
+            channel_dict[_decode(flag_name)] = (mask >> i) & 1
 
     # -- Calculate the DEFAULT channel
     try:

@@ -60,13 +60,9 @@ def _mean_sq_1d(arr: npt.NDArray[Any]) -> float:
     n = flat.size
     if n == 0:
         return 0.0
-    step = 65536
-    if n <= step:
-        w = flat.astype(np.float64, copy=False)
-        return float(np.dot(w, w) / n)
     acc = 0.0
-    for i in range(0, n, step):
-        w = flat[i : i + step].astype(np.float64, copy=False)
+    for i in range(0, n, 65536):
+        w = flat[i : i + 65536].astype(np.float64, copy=False)
         acc += float(np.dot(w, w))
     return float(acc / n)
 
@@ -197,9 +193,8 @@ def write_product(product: BandProduct, path: str | Path, *, overwrite: bool = F
             f.attrs["amplitude_convention"] = AMPLITUDE_CONVENTION
             for key, value in product.attrs.items():
                 f.attrs[key] = _attr_value(value)
-            f.create_dataset("data", data=data_arr, compression="gzip", compression_opts=1, shuffle=True)
-            f.create_dataset("window", data=win_arr, compression="gzip", compression_opts=1, shuffle=True)
-            f.create_dataset("mask", data=mask_arr, compression="gzip", compression_opts=1, shuffle=True)
+            for name, arr in (("data", data_arr), ("window", win_arr), ("mask", mask_arr)):
+                f.create_dataset(name, data=arr, compression="gzip", compression_opts=1, shuffle=True)
             for name, table in product.tables.items():
                 g = f.create_group(name)
                 for col, values in table.items():
