@@ -13,7 +13,7 @@ Each product is one detector in one band `[fmin, fmin + B]`:
 ## Install
 
 ```bash
-pip install -e .                 # core: numpy, scipy, h5py
+pip install -e .                 # core: numpy, scipy, h5py, numba, ducc0
 pip install -e ".[dev]"          # + pytest
 pip install -e ".[validation]"   # + LALSuite, for scripts/validation
 ```
@@ -31,7 +31,8 @@ python -m strainer clean --data-dir /path/to/files --out-dir products/H1 --ifo H
 ```
 
 Real runs belong on a cluster node: many cores and a scratch disk (`--work-dir`) with room for the
-conditioned strain and the output of all bands (0.85 TB for O4a H1, 20–2000 Hz, as float32).
+conditioned strain and the output of all bands (0.85 TB for O4a H1, 20–2000 Hz, as float32;
+about 42 min per detector on 64 cores on marvin).
 
 or give bands directly with `--band 100.68 0.1 --band 145.4 0.1`.
 

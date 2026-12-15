@@ -8,34 +8,34 @@
 ```
 plan_bands(f_lo, f_hi, tspan, ...) ──▶ [BandSpec(fmin, B, usable)]             planning.py
 scan_directory(data_dir, ifo) ──▶ [RawFile] ──contiguous_runs──▶ [[RawFile]]   inventory.py
-          │
+          │  parallel single-pass header + DQ read
           ▼  per run
-RunData(files, dq_flags)          1 Hz good mask (DQ and injection bits)         conditioning.py
-check_strain(file)                per file, parallel: NaN/inf or constant DQ-good seconds
+RunData(files, dq_flags, gwosc_files)  1 Hz good mask (DQ and injection bits)    conditioning.py
           │
-          ▼  per run, parallel (pipeline._task_condition)
-condition_run(run, GateParams, path)  ──▶ ConditionedRun (.npy in a private scratch folder)
-   high-pass per DQ stretch (chunked, zero phase) × 8 s edge tapers; zero elsewhere
-detect_gates_run(cond, GateParams, epoch, context=64) ──▶ [Gate]
-   per file block, whitened by min(file PSD, run PSD); detections merged over blocks
+          ▼  stretch chunks in parallel (long runs split across workers; strain check fused)
+condition_stretch_chunk / check_run_stretches ──▶ ConditionedRun (.npy in private scratch)
+   verifies finite/non-constant DQ-good seconds inline; high-pass (ducc0 oaconvolve) × 8 s tapers
+detect_gates (parallel per file block with 64 s context) ──▶ [Gate]
+   whitened by min(file PSD, run PSD); detections merged over blocks
           │
-mean_psd (gate-free segments) ──▶ inband_shape per band ──▶ FFTChannelizer.set_shape    noise.py
+mean_psd (parallel batched ducc0 rfft) ──▶ inband_shape ──▶ FFTChannelizer.set_shape    noise.py
           │
           ▼  all runs
-ConditionedStrain(runs, gates)    reader(gps, n): conditioned strain × gate window; weights(gps, n)
+ConditionedStrain(runs, gates)    O(log R) run lookup; reusable out= block/weight buffers
           │
-          ▼  blocks in parallel (pipeline._task_channelize); all bands in one pass if the scratch
-          │  disk holds their output, else per chunk of bands (one pass over the strain per chunk)
-fill_lines(block, w_gate, w_stretch) ──▶ strong lines put back into the block's gates   conditioning.py
-FFTChannelizer.band_from_spectrum ──▶ memory-mapped (n_bands_B, n) array per bandwidth   channelize.py
+          ▼  contiguous block parts in parallel (pipeline._task_channelize_part); all bands in one
+          │  pass if scratch holds them; consumed Stage 3 .npy unlinked progressively when keep_work=False
+fill_lines(block, w_gate, w_stretch) ──▶ 1×f64 + 5×f32 ducc0 PG iterations + Numba dilation  conditioning.py
+FFTChannelizer.rfft_block (f64) + channelize_grouped ──▶ private block-part .npy per B       channelize.py
+   Numba cyclic band folding + 1 batched 2D ducc0 IFFT per unique bandwidth B
           │
-          ▼  per band, parallel (pipeline._task_finalize)
-output_window (once per bandwidth) ──▶ window, mask;  x = 0 in the gaps between stretches
-veto_band: narrowband_veto, excess_power_veto, repeated ──▶ zero outliers       noise.py
-estimate_noise ──▶ Sx per 1800 s, lines, broad lines, sqrt_sx
+          ▼  per band, parallel LPT-ordered by descending B (pipeline._task_finalize)
+output_window + near-gate/edge masks (cached per B; Numba grid paint)
+veto_band: zero-alloc Numba narrowband + L1 ring-buffer excess-power veto (scale_out reuse)  noise.py
+estimate_noise (L2 batched ducc0 rfft + BLAS dgemv + Numba _running_quantile) ──▶ Sx, lines, sqrt_sx
 segment_veto ──▶ drop segments > 100 x the band's median Sx, then estimate_noise again
           │
-BandProduct ──write_product──▶ H1_<fmin>-<fmax>Hz_<gps>-<dur>.h5               products.py
+BandProduct ──write_product (gzip-1 + shuffle, zero-copy views)──▶ H1_...h5     products.py
           │
 export_rustyprune([products], out, tstart, duration, tseg) ──▶ data.npy, band.json, ...
 ```
@@ -54,15 +54,15 @@ export_rustyprune([products], out, tstart, duration, tseg) ──▶ data.npy, b
   - The heterodyne phase per block is `(fmin · (s_b − epoch)) mod 1`, computed exactly; `fmin · T` must be an integer (checked).
   - The rate is 2B by construction.
 - **One broadband step, then cheap per-band steps.**
-  - Conditioning and gating run once per detector.
-  - One FFT per 7200 s block serves every band (of a chunk, if the scratch disk cannot hold all bands at once).
-  - The per-band work is a few thousand bins per block.
-- **Memory and disk.** Memory is bounded by `workers`, not by the number of bands or days. The conditioned strain and the channelizer output stay in a private scratch folder (`work_dir/strainer-<ifo>-XXXX`), deleted afterwards; `work_dtype="float32"` halves both. If half of the free scratch space cannot hold the output of all bands, they are done in chunks (`chunk_gb`), each a full pass over the strain.
-- **Fail early.** Settings, the band grid, Nyquist, existing products and bad strain are checked before the conditioning starts.
+  - Conditioning and gating run once per detector, with long runs split into parallel stretch chunks and per-file gating tasks.
+  - One float64 `ducc0` FFT per 7200 s block serves every band (via `_fft.py` reusable buffers), followed by a Numba cyclic-fold kernel and one batched 2D IFFT per unique bandwidth `B`.
+  - Narrowband vetoes, noise estimation, and `_running_quantile` run as zero-allocation `@numba.njit(nogil=True, cache=True)` kernels (caches pre-warmed once in the parent; worker BLAS/OpenMP/Numba thread counts pinned to 1).
+- **Memory and disk.** Memory is bounded by `workers`, not by the number of bands or days. The conditioned strain and channelizer output stay in a private scratch folder (`work_dir/strainer-<ifo>-XXXX`), deleted afterwards; `work_dtype="float32"` halves both. Stage 5 writes private sequential block-part files (`chunk*_p*_B*.npy`) per worker rather than contending on shared strided `mmap` files, and progressively unlinks consumed Stage 3 `.npy` files on the final chunk when `keep_work=False` so narrowband scratch stays resident in page cache. If half of the free scratch space cannot hold all bands, they are done in chunks (`chunk_gb`), each a full pass over the strain.
+- **Fail early.** Settings, the band grid, Nyquist and existing products are checked before any HDF5 reads; bad DQ-good strain is checked inline during the single conditioning read pass and raises before gating or writing products (`bad_strain="raise"`), or can be checked standalone via `python -m strainer check`.
 - **Lines are kept, noise is gated.** A gate removes the broadband noise and the glitch; the narrowband content around strong lines is interpolated across it (`fill_lines`), so gates do not spread lines over their bands.
 - **Store, don't decide for the search.** Gaps are zero, as the searches expect. The weights, mask, per-segment noise, gates, vetoes, lines and usable source range are stored, so a later mask-aware or noise-weighted search can use them.
 
-## Product file (HDF5, `FORMAT_VERSION = "2.0"`)
+## Product file (HDF5, `FORMAT_VERSION = "2.0"`, `gzip` level 1 + `shuffle`)
 
 | Item | Content |
 |---|---|

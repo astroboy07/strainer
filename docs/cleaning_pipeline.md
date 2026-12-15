@@ -2,7 +2,7 @@
 
 This is the reference for the cleaning that feeds the fully coherent all-sky
 CW searches (rustyprune, pyloki) over 20–2000 Hz. It describes the pipeline
-as of 2026-11-24 (v2 plus the fixes of ISSUES.md sections A and R). The history of
+as of 2026-12-15 (v2 plus the fixes of ISSUES.md sections A and R, and the Numba/`ducc0` performance pass). The history of
 the v1 → v2 redesign and its first validation is in `cleaning_report.md`.
 
 Contents:
@@ -46,22 +46,22 @@ products into rustyprune's `data.npy` + `band.json` (§4.11).
  plan_bands ─▶ bands file (fmin, B, usable source range)                     planning.py
                     │
  GWOSC 4 kHz files  ▼
-   │ inventory: check each file, group back-to-back files into runs          inventory.py
+   │ inventory: parallel single-pass header + DQ read, group into runs       inventory.py
    │ DQ bits: DATA + NO_STOCH_HW_INJ + NO_DETCHAR_HW_INJ (CW injections kept)
-   │ strain check: every DQ-good second finite and not constant
    ▼
- per run, as ONE series (parallel over runs) ───────────────────────────── conditioning.py
+ per run, as ONE series (long runs split across parallel stretch chunks) ── conditioning.py
+   │ fused strain check: every DQ-good second finite and not constant (single HDF5 read)
    │ DQ stretches (>= 16 s)
    │ zero-phase high-pass: <= 10 Hz at -120 dB, flat >= 15 Hz
    │ 8 s half-Hann taper at each stretch end
-   │ gating: whitened 20-1700 Hz, per file with 64 s context, seed 20 sigma / extent 6 sigma,
+   │ gating (parallel per file with 64 s context): whitened 20-1700 Hz, seed 20 sigma / extent 6 sigma,
    │         merged over files; zero +-0.25 s, 4 s Hann tapers  ──▶ one GPS gate list
    ▼
  mean PSD of the gate-free conditioned strain ──▶ in-band flattening gain g(f) per band
    ▼
- FFT channelizer (parallel over 2 h blocks; one FFT per block serves every band) ── channelize.py
-   │ line fill: strong lines are put back into the block's gates (only the rest is gated)
-   │ output streamed to memory-mapped scratch; all bands in one pass if the scratch disk holds them
+ FFT channelizer (parallel over contiguous 2 h block parts; 1 f64 FFT/block) ── channelize.py
+   │ line fill: strong lines put back into gates (1xf64 + 5xf32 ducc0 FFTs + Numba)
+   │ Numba cyclic fold + batched 2D IFFTs per bandwidth into private block-part .npy scratch
    ▼
  per band (parallel over bands) ──────────────────────────────────── pipeline.py, noise.py
    │ window, mask (once per bandwidth); data = 0 in the gaps between stretches
@@ -146,11 +146,14 @@ whole band.
   also have `CW_CAT1` and `STOCH_CAT1`; inside `DATA` they remove 0 s and
   119 s of the 160.6 days.
 
-### 4.2 Strain check (`conditioning.check_strain`)
+### 4.2 Strain check (`conditioning.check_strain`, `check_strain_array`)
 Every DQ-good second must be finite and not constant (a dead or zero-filled
-channel). By default such seconds raise before any processing, naming GPS
-times; `bad_strain="drop"` treats them as DQ-bad and counts them in the
-products. `python -m strainer check` runs only this step.
+channel). Inside `run_pipeline`, this check is fused into conditioning's
+single HDF5 read pass (`condition_stretch_chunk` / `check_run_stretches`),
+avoiding a duplicate read of the raw files. By default any bad second raises
+before gating or writing products, naming GPS times; `bad_strain="drop"`
+treats them as DQ-bad and counts them in the products. `python -m strainer check`
+runs only the standalone strain check.
 
 ### 4.3 Conditioning (`condition_run`)
 - **Stretches:** runs of good seconds; shorter than 16 s are dropped.
@@ -208,10 +211,14 @@ products. `python -m strainer check` runs only this step.
   Only gated data go in, so nothing of a glitch comes back, and what does come
   back is confined to within a few mHz of lines that are listed anyway. A CW
   signal or hardware injection is far too weak to be in M. Blocks without a
-  gate or without a strong line are not touched. The window and mask are
-  unchanged: they describe the broadband noise. What remains is the leakage
-  from the ends of the DQ stretches, where the line really switches off
-  (§7). `GateParams.line_fill = False` turns it off.
+  gate or without a strong line are not touched. The initial FFT and strong-bin
+  mask run in float64 (for identical bin selection on wandering lines), while the
+  Papoulis-Gerchberg iterations on the isolated lines run in float32 via `ducc0`
+  with reusable buffers (keeping end-to-end difference below 4.3e-6 rms); the
+  untapered channelizer FFT stays float64. The window and mask are unchanged:
+  they describe the broadband noise. What remains is the leakage from the ends
+  of the DQ stretches, where the line really switches off (§7).
+  `GateParams.line_fill = False` turns it off.
 
 ### 4.5 Scratch data
 The conditioned strain is written to a private scratch folder
@@ -228,7 +235,12 @@ the free space of the scratch disk allows it (`chunk_gb = None`). Otherwise
 the bands are split into chunks, and **every chunk reads, gates and
 transforms all the strain again** (ISSUES.md R3): for all 9,137 O4a bands,
 1.21 TB of float64 output (0.61 TB as float32) in one pass, against 152
-passes with the old fixed 8 GB chunks. The log states the number of passes.
+passes with the old fixed 8 GB chunks. Workers accumulate contiguous block
+parts in RAM and write private sequential `.npy` part files per bandwidth
+(`chunk*_p*_B*.npy`) to avoid shared `mmap` inode contention; on the final
+chunk with `keep_work=False`, consumed Stage 3 `.npy` files are unlinked
+progressively so the narrowband scratch fits in page cache. The log states
+the number of passes.
 
 ### 4.6 In-band flattening (`noise.mean_psd`, `noise.inband_shape`, `FFTChannelizer.set_shape`)
 The searches use one variance per band, so the noise must be white inside the
@@ -267,6 +279,10 @@ x   = 2 Re[ e^{-2 pi i fmin (s_b - t0)} M ifft(Y) ]   keep the central hop
   block, so splitting the bands, the blocks or the workers changes nothing
   (bit-identical, tested). Splitting the *GPS range* is different: the cut
   becomes a tapered data edge.
+- **Batched execution (`_fft.py`, `channelize.py`):** each 2 h block uses a
+  reusable float64 `ducc0` `rfft` buffer, folds all bands in one Numba kernel,
+  and runs one batched 2D `ducc0` IFFT per unique bandwidth `B` (10 calls per
+  block for O4a instead of 9,137).
 
 ### 4.8 Window and mask (`output_window`)
 Sample n stands for the slot `[t_n − 1/(4B), t_n + 1/(4B))`. `window` is the
@@ -337,12 +353,16 @@ stationary line raises it and is never vetoed):
   segments.
 
 A CW signal is far below the noise per sample and per window, and a line it
-makes is kept out of Sx, so no veto touches it.
+makes is kept out of Sx, so no veto touches it. `veto_band` (dirty-segment
+scales + L1 ring-buffer sliding windows), `_running_quantile`, and the
+near-gate/edge grid masks run as zero-allocation `@numba.njit` kernels with
+per-worker buffer reuse so 64-worker finalization avoids Linux page-fault
+thrashing.
 
 ### 4.11 Products and export (`products.py`)
-- One HDF5 file per detector and band, written under a unique temporary name
-  and linked into place (a crash leaves nothing; a parallel job's product is
-  never silently replaced).
+- One HDF5 file per detector and band (`gzip` level 1 with `shuffle`), written
+  under a unique temporary name and linked into place (a crash leaves nothing;
+  a parallel job's product is never silently replaced).
 - Diagnostics per band: `near_gate_mean_z`, `near_edge_mean_z`, `far_mean_z`
   (1 for clean data), `n_vetoes`, `n_excess_vetoes`, `n_segment_vetoes`,
   `variance_ratio`, `n_lines`, `n_broad_lines`, the GWOSC anti-alias gain at
@@ -371,11 +391,14 @@ python -m strainer export OUT/H1_100.68-100.78Hz_*.h5 --out-dir ROOT_frames \
        --tstart 1238319104 --duration 345600 --tseg 86400
 ```
 
-- `--workers N`: conditioning (per run), strain check (per file),
-  channelizing (per block) and the per-band steps (per band) run in N
-  processes. Memory: about 2 GB per worker for channelizing (with the line
-  fill), up to ~2 GB per worker for a 1 Hz band over 250 days in the
-  per-band step.
+- `--workers N`: metadata reads, conditioning (long runs split into stretch
+  chunks with fused strain check), gating (per file), channelizing (per
+  contiguous block part) and per-band finalization (LPT-ordered by descending
+  `B`) run in N processes. Numba caches are warmed once in the parent before
+  forking, and OpenMP/OpenBLAS/Numba threads are pinned to 1 per worker.
+  Memory: about 2 GB per worker for channelizing (with the line fill and
+  block-part buffers), up to ~2 GB per worker for a 1 Hz band over 250 days
+  in the per-band step.
 - The code is meant to run on a cluster node (many cores, a large scratch
   disk); the laptop is for editing and the unit tests.
 - `--work-dir`: scratch parent, on a disk with room for the conditioned
@@ -388,9 +411,12 @@ python -m strainer export OUT/H1_100.68-100.78Hz_*.h5 --out-dir ROOT_frames \
   `if __name__ == "__main__":` (spawned workers re-import the script).
 - The same `epoch` for H1 and L1 makes their products align sample for sample.
 
-On marvin (192 cores, 755 GB): code in `/SMALLDATA/saifa/strainer/code`,
+On marvin (96 physical cores / 192 HT threads, 755 GiB RAM; `/BIGDATA` HDD
+inputs, `/SMALLDATA` 8×NVMe scratch): code in `/SMALLDATA/saifa/strainer/code`,
 Python in `/SMALLDATA/saifa/strainer/env`, runs in
-`/SMALLDATA/saifa/strainer/runs`. See §6.4 and §6.5 for the full-scale timing.
+`/SMALLDATA/saifa/strainer/runs`. Keep `--workers 64` on marvin (already
+saturates 4-socket memory bandwidth with less kernel contention than 96).
+See §6.4–§6.6 for full-scale validation and timing.
 
 ## 6. Validation
 
@@ -522,9 +548,39 @@ sqrt_sx (1e-24 /√Hz):
 - **Hardware injections** P05, P06, P16, P01, P04, P14: amplitudes 0.956,
   0.981, 0.962, 0.970, 1.004, 0.981 and phases within 0.05 rad, the same
   as in §6.4.
-- **Time:** conditioning 8 min, channelizing with the line fill 27–35 min
-  (4 min without), per-band steps 1.5 min, 64 workers; 77 unit tests pass
-  on marvin.
+- **Time (before §6.6 optimization):** conditioning 8 min, channelizing with
+  the line fill 27–35 min (4 min without), per-band steps 1.5 min (100 bands),
+  64 workers; 77 unit tests pass on marvin.
+
+### 6.6 Performance optimization, full O4a on marvin (2026-12-15)
+Replaced SciPy's SSE2 `pocketfft` calls with AVX-512 `ducc0` + reusable
+buffers (`_fft.py`), fused Stage 2 strain checks into Stage 3 chunked
+conditioning, batched Stage 5d channelization by unique bandwidth with Numba
+folding and private block-part `.npy` scratch, compiled zero-allocation Numba
+kernels for Stage 7 (`veto_band`, `_running_quantile`, `_paint_near_grid`),
+and switched HDF5 writes to `gzip` level 1 + `shuffle`.
+
+Measured wall times on `marvin` (`workers=64`, `work_dtype="float32"`, all
+9,137 planned O4a bands per detector, 3,901 files / 438 GB on `/BIGDATA`):
+
+| Stage | Before (Warm / Cold) | After (Warm / Cold) | Speedup |
+|---|---:|---:|---:|
+| 1. Inventory + `RunData` (3,901 files) | 1.8m / 2.1m | 2.5s / 9.0s | 43× / 14× |
+| 2–4. Strain check + condition + gates | 10.4m / 18.9m | 10.8m / 15.0m | 1.26× cold |
+| 5a. `mean_psd` + 9,137 `inband_shape` | 1.4m | 1.0m | 1.35× |
+| 5b–5c. `fill_lines` + 7th `f64` `rfft` | 30.7m | 13.0m | 2.36× |
+| 5d. 9,137-band chan + 606 GB scratch | 12.9m | 1.9m | 6.8× |
+| 6–7. `window`, `veto_band`, `noise`, `_near` | 148.2m | 5.2m | 28.5× |
+| 8. `write_product` (9,137 `.h5`) | 8.7m (`gzip-4`) | 5.7m (`gzip-1`) | 1.53× |
+| **1 detector total** | **3.57 h / 3.72 h** | **37.5m / 41.8m** | **5.7× / 5.3×** |
+| **Full O4a (`H1 + L1`)** | **7.14 h / 7.43 h** | **1.25 h / 1.39 h** | **Saves ~6.0 h** |
+
+Verification against the pre-optimization baseline on real O4a H1 data
+(20 files, 6 runs, 76 blocks, 16 bands across `B ∈ {0.1, 0.2, 0.5, 1.0}`):
+77/77 `pytest` tests pass, **0 / 3,820,064** mismatched mask samples,
+end-to-end `max_rms_rel = 4.3e-6` (< 1e-5 spec), `max_sqrt_sx_rel = 3.0e-8`,
+and identical HDF5 tables/attributes. An end-to-end 326-file (~1 month O4a H1)
+run across all 9,137 bands completed in 206 s at 64 workers (36.6 GB written).
 
 ## 7. What the search must still do, and known limits
 
@@ -558,8 +614,9 @@ sqrt_sx (1e-24 /√Hz):
 - **Segment veto:** a piece of a segment shorter than 90 s, or in a band
   where lines leave too little free bandwidth (59.98–60.08 Hz), cannot be
   measured and stays.
-- **Line fill cost:** six more FFTs per 2 h block (27–35 min instead of 4
-  for a pass over O4a on 64 workers).
+- **Line fill cost:** six more FFTs per 2 h block (~13 min for a pass over
+  O4a on 64 workers with `ducc0` AVX-512 and float32 PG iterations, down from
+  27–35 min).
 - **Line fill next to a much stronger line:** a line below 1 % of the
   strongest one within 0.25 Hz is not kept (the condition that keeps the
   gates' own leakage out). At 1000.44 Hz the power next to gates is 1.21
@@ -570,8 +627,9 @@ sqrt_sx (1e-24 /√Hz):
 - **Lines** are listed and excluded from Sx, not subtracted.
 - **Appending data** to an earlier run is not supported; rerun (with
   `--skip-existing` to resume).
-- **Conditioning** is parallel per run, so the longest run sets its wall
-  time (12–19 min for O4a on 64 workers).
+- **Conditioning and gating** split long runs into parallel stretch chunks
+  and per-file tasks across workers (72-file run tail cut from ~4 min to 23 s;
+  fused Stage 2–4 takes ~15 min cold / ~11 min warm for O4a on 64 workers).
 - **Hardware injections in O4** keep the O3 phase parameters but most have
   new amplitudes (arXiv:2603.14168, Table I).
 
