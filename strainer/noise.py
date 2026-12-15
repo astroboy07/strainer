@@ -36,14 +36,10 @@ from functools import lru_cache
 import numba
 import numpy as np
 import numpy.typing as npt
-from scipy import fft as sfft, ndimage, signal, special, stats
+from scipy import ndimage, signal, special, stats
 
+from ._fft import rfft
 from .config import NoiseParams, VetoParams
-
-try:
-    import ducc0.fft as _ducc_fft
-except ImportError:  # pragma: no cover - graceful fallback when ducc0 is absent
-    _ducc_fft = None
 
 __all__ = [
     "NoiseEstimate",
@@ -61,47 +57,23 @@ __all__ = [
     "warmup_numba",
 ]
 
-
 #: A partly filled noise segment needs at least this fraction of its data for the segment veto to measure it.
 PARTIAL_MIN_LIVE = 0.05
 
 _CHI2_1_MEDIAN = 0.45493642311957283  # median of a chi-square variable with 1 degree of freedom
 _LN2 = float(np.log(2.0))
+_EMPTY_I64 = np.zeros(0, dtype=np.int64)
+_EMPTY_F64 = np.zeros(0, dtype=np.float64)
 
 
-def _rfft_1d(x: npt.NDArray[np.float64], out: npt.NDArray[np.complex128] | None = None) -> npt.NDArray[np.complex128]:
-    """1-D real-to-complex forward FFT with nthreads=1 and optional pre-allocated *out*."""
-    if _ducc_fft is not None:
-        return _ducc_fft.r2c(x, axes=(0,), forward=True, inorm=0, out=out, nthreads=1)
-    res = np.asarray(sfft.rfft(x, workers=1), dtype=np.complex128)
-    if out is not None:
-        out[:] = res
-        return out
-    return res
-
-
-def _rfft_2d_axis1(
-    X: npt.NDArray[np.float64], out: npt.NDArray[np.complex128] | None = None
-) -> npt.NDArray[np.complex128]:
-    """Batched 2-D real-to-complex forward FFT along axis 1 with nthreads=1."""
-    if _ducc_fft is not None:
-        return _ducc_fft.r2c(X, axes=(1,), forward=True, inorm=0, out=out, nthreads=1)
-    res = np.asarray(sfft.rfft(X, axis=1, workers=1), dtype=np.complex128)
-    if out is not None:
-        out[:] = res
-        return out
-    return res
+def _as_float_array(arr: npt.ArrayLike) -> npt.NDArray[np.floating]:
+    out = np.asarray(arr)
+    return out if out.dtype in (np.float32, np.float64) else np.asarray(out, dtype=np.float64)
 
 
 # ---------------------------------------------------------------------------
-# Cached statistical quantile / inverse-survival helpers
+# Cached statistical quantile / window helpers
 # ---------------------------------------------------------------------------
-@lru_cache(maxsize=4096)
-def _gamma_median(n: int) -> float:
-    """Median of Gamma(n, 1/n) (the mean of n unit exponentials)."""
-    return float(stats.gamma.median(a=n, scale=1.0 / n))
-
-
 @lru_cache(maxsize=16384)
 def _gamma_isf(p: float, n: int) -> float:
     return float(stats.gamma.isf(p, a=n, scale=1.0 / n))
@@ -122,8 +94,7 @@ def _chi2_mean_thr(k: int, p: float) -> float:
 @lru_cache(maxsize=16384)
 def _chi2_min_bound(W: int, k_min: int, p: float) -> float:
     """Exact minimum of ``chi2.isf(p, k) / k`` over ``k in [k_min, W]``."""
-    if p <= 0.1:
-        # Strictly decreasing in k >= 1 for upper-tail p <= 0.1.
+    if p <= 0.1:  # strictly decreasing in k >= 1 for upper-tail p <= 0.1
         return _chi2_mean_thr(W, p)
     ks = np.arange(max(1, k_min), W + 1, dtype=np.float64)
     return float(np.min(special.chdtri(ks, float(p)) / ks))
@@ -148,16 +119,13 @@ def _hann_window(nper: int) -> tuple[npt.NDArray[np.float64], float]:
 
 
 # ---------------------------------------------------------------------------
-# Numba @njit(nogil=True, cache=True) compiled zero-allocation kernels
-# NOTE: Never reassign an ndarray local variable inside a Numba loop, as that
-# triggers NRT atomic incref/decref on every loop iteration. Fixed-capacity
-# output buffers with clean overflow retry keep all inner loops 100% NRT-free.
+# Numba @njit(nogil=True, cache=True) zero-allocation kernels
+# Fixed-capacity output buffers with overflow retry keep inner loops NRT-free.
 # ---------------------------------------------------------------------------
 @numba.njit(nogil=True, cache=True)
 def _select_kth(buf: np.ndarray, n: int, k: int) -> float:
     """In-place median-of-three Hoare Quickselect partitioning *buf[:n]* around rank *k*."""
-    lo = 0
-    hi = n - 1
+    lo, hi = 0, n - 1
     while lo < hi:
         mid = (lo + hi) >> 1
         if buf[mid] < buf[lo]:
@@ -170,8 +138,7 @@ def _select_kth(buf: np.ndarray, n: int, k: int) -> float:
             return buf[k]
         pivot = buf[mid]
         buf[mid], buf[hi - 1] = buf[hi - 1], buf[mid]
-        i = lo
-        j = hi - 1
+        i, j = lo, hi - 1
         while True:
             i += 1
             while buf[i] < pivot:
@@ -206,9 +173,7 @@ def _quantile_of_buf(buf: np.ndarray, cnt: int, q: float) -> float:
         for j in range(1, k):
             if buf[j] > v_lo:
                 v_lo = buf[j]
-        if v_lo == v_hi:
-            return v_lo
-        return 0.5 * (v_lo + v_hi)
+        return v_lo if v_lo == v_hi else 0.5 * (v_lo + v_hi)
     pos = q * (cnt - 1)
     k_lo = int(math.floor(pos))
     frac = pos - k_lo
@@ -219,9 +184,7 @@ def _quantile_of_buf(buf: np.ndarray, cnt: int, q: float) -> float:
     for j in range(k_lo + 2, cnt):
         if buf[j] < v_hi:
             v_hi = buf[j]
-    if v_lo == v_hi:
-        return v_lo
-    return v_lo + frac * (v_hi - v_lo)
+    return v_lo if v_lo == v_hi else v_lo + frac * (v_hi - v_lo)
 
 
 @numba.njit(nogil=True, cache=True)
@@ -238,10 +201,7 @@ def _running_quantile_nb(r: np.ndarray, h: int, q: float) -> np.ndarray:
             if not np.isnan(v):
                 buf[cnt] = v
                 cnt += 1
-        if cnt == 0:
-            out[i] = np.nan
-        else:
-            out[i] = _quantile_of_buf(buf, cnt, q)
+        out[i] = np.nan if cnt == 0 else _quantile_of_buf(buf, cnt, q)
     return out
 
 
@@ -251,12 +211,10 @@ def _segment_duty_live_nb(
 ) -> tuple[np.ndarray, np.ndarray]:
     duty = np.empty(nseg, dtype=np.float64)
     live = np.empty(nseg, dtype=np.float64)
-    inv_t2 = 1.0 / t2
-    inv_seg_n = 1.0 / seg_n
+    inv_t2, inv_seg_n = 1.0 / t2, 1.0 / seg_n
     for s in range(nseg):
         base = a0 + s * seg_n
-        sum_w2 = 0.0
-        sum_wt = 0.0
+        sum_w2 = sum_wt = 0.0
         for j in range(seg_n):
             wj = np.float64(window[base + j])
             w2j = wj * wj
@@ -269,14 +227,7 @@ def _segment_duty_live_nb(
 
 @numba.njit(nogil=True, cache=True)
 def _fill_tapered_batch_nb(
-    data: np.ndarray,
-    a0: int,
-    seg_n: int,
-    used: np.ndarray,
-    b0: int,
-    b1: int,
-    taper: np.ndarray,
-    out_batch: np.ndarray,
+    data: np.ndarray, a0: int, seg_n: int, used: np.ndarray, b0: int, b1: int, taper: np.ndarray, out_batch: np.ndarray
 ) -> None:
     for u in range(b0, b1):
         row = u - b0
@@ -287,13 +238,7 @@ def _fill_tapered_batch_nb(
 
 @numba.njit(nogil=True, cache=True)
 def _periodogram_batch_nb(
-    F_batch: np.ndarray,
-    duty: np.ndarray,
-    used: np.ndarray,
-    b0: int,
-    b1: int,
-    fs_t2: float,
-    P: np.ndarray,
+    F_batch: np.ndarray, duty: np.ndarray, used: np.ndarray, b0: int, b1: int, fs_t2: float, P: np.ndarray
 ) -> None:
     n_freq = F_batch.shape[1]
     for u in range(b0, b1):
@@ -301,15 +246,12 @@ def _periodogram_batch_nb(
         norm = 2.0 / (fs_t2 * duty[used[u]])
         for j in range(n_freq):
             c = F_batch[row, j]
-            re = c.real
-            im = c.imag
-            P[u, j] = (re * re + im * im) * norm
+            P[u, j] = (c.real * c.real + c.imag * c.imag) * norm
 
 
 @numba.njit(nogil=True, cache=True)
 def _row_medians_masked_nb(P: np.ndarray, keep_idx: np.ndarray) -> np.ndarray:
-    n_rows = P.shape[0]
-    n_keep = keep_idx.size
+    n_rows, n_keep = P.shape[0], keep_idx.size
     out = np.empty(n_rows, dtype=np.float64)
     buf = np.empty(n_keep, dtype=np.float64)
     inv_ln2 = 1.0 / _LN2
@@ -322,8 +264,7 @@ def _row_medians_masked_nb(P: np.ndarray, keep_idx: np.ndarray) -> np.ndarray:
 
 @numba.njit(nogil=True, cache=True)
 def _row_means_masked_nb(P: np.ndarray, keep_idx: np.ndarray) -> np.ndarray:
-    n_rows = P.shape[0]
-    n_keep = keep_idx.size
+    n_rows, n_keep = P.shape[0], keep_idx.size
     out = np.empty(n_rows, dtype=np.float64)
     inv_n = 1.0 / n_keep
     for u in range(n_rows):
@@ -337,14 +278,10 @@ def _row_means_masked_nb(P: np.ndarray, keep_idx: np.ndarray) -> np.ndarray:
 @numba.njit(nogil=True, cache=True)
 def _masked_variance_nb(data: np.ndarray, window: np.ndarray, mask: np.ndarray) -> tuple[float, int]:
     """Block-accumulated two-pass variance matching NumPy pairwise summation precision."""
-    n = data.size
-    cnt = 0
-    sum_x = 0.0
-    blk = 1024
+    n, cnt, sum_x, blk = data.size, 0, 0.0, 1024
     for b0 in range(0, n, blk):
         b1 = n if b0 + blk > n else b0 + blk
-        b_sum = 0.0
-        b_cnt = 0
+        b_sum, b_cnt = 0.0, 0
         for i in range(b0, b1):
             if mask[i] and window[i] > 0:
                 b_sum += data[i]
@@ -368,42 +305,26 @@ def _masked_variance_nb(data: np.ndarray, window: np.ndarray, mask: np.ndarray) 
 
 @numba.njit(nogil=True, cache=True)
 def _compute_one_seg_scale_nb(
-    data: np.ndarray,
-    window: np.ndarray,
-    s: int,
-    seg_n: int,
-    pad_lo: int,
-    min_count: int,
-    buf: np.ndarray,
+    data: np.ndarray, window: np.ndarray, s: int, seg_n: int, pad_lo: int, min_count: int, buf: np.ndarray
 ) -> tuple[float, bool]:
     n = data.size
-    i0 = s * seg_n - pad_lo
-    i1 = i0 + seg_n
-    if i0 < 0:
-        i0 = 0
-    if i1 > n:
-        i1 = n
+    i0 = max(0, s * seg_n - pad_lo)
+    i1 = min(n, s * seg_n - pad_lo + seg_n)
     if i1 - i0 < min_count:
         return np.nan, False
-    cnt = 0
-    n_fin = 0
+    cnt = n_fin = 0
     for i in range(i0, i1):
         if window[i] > 0.5:
-            x = data[i]
-            sq = x * x
-            if np.isfinite(sq):
+            sq = data[i] * data[i]
+            if not np.isnan(sq):
                 buf[cnt] = sq
                 cnt += 1
-                n_fin += 1
-            elif not np.isnan(sq):
-                buf[cnt] = sq
-                cnt += 1
+                if np.isfinite(sq):
+                    n_fin += 1
     if n_fin < min_count or cnt == 0:
         return np.nan, False
     sc = _quantile_of_buf(buf, cnt, 0.5) / _CHI2_1_MEDIAN
-    if np.isfinite(sc) and sc > 0.0:
-        return sc, True
-    return sc, False
+    return sc, bool(np.isfinite(sc) and sc > 0.0)
 
 
 @numba.njit(nogil=True, cache=True)
@@ -416,8 +337,7 @@ def _fill_nearest_seg_scales_nb(raw_scale: np.ndarray, raw_ok: np.ndarray, fille
             good[n_good] = s
             n_good += 1
     if n_good == 0:
-        for s in range(n_segs):
-            filled_scale[s] = 1.0
+        filled_scale[:] = 1.0
         return
     g = 0
     for s in range(n_segs):
@@ -430,53 +350,19 @@ def _fill_nearest_seg_scales_nb(raw_scale: np.ndarray, raw_ok: np.ndarray, fille
                 g += 1
             left = good[0] if g == 0 else good[g - 1]
             right = good[n_good - 1] if g >= n_good else good[g]
-            if abs(s - left) <= abs(right - s):
-                filled_scale[s] = raw_scale[left]
-            else:
-                filled_scale[s] = raw_scale[right]
-
-
-@numba.njit(nogil=True, cache=True)
-def _init_seg_scales_nb(
-    data: np.ndarray,
-    window: np.ndarray,
-    n_segs: int,
-    seg_n: int,
-    pad_lo: int,
-    min_count: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    raw_scale = np.empty(n_segs, dtype=np.float64)
-    raw_ok = np.empty(n_segs, dtype=np.bool_)
-    filled_scale = np.empty(n_segs, dtype=np.float64)
-    buf = np.empty(seg_n, dtype=np.float64)
-    for s in range(n_segs):
-        sc, ok = _compute_one_seg_scale_nb(data, window, s, seg_n, pad_lo, min_count, buf)
-        raw_scale[s] = sc
-        raw_ok[s] = ok
-    _fill_nearest_seg_scales_nb(raw_scale, raw_ok, filled_scale)
-    return raw_scale, raw_ok, filled_scale
+            filled_scale[s] = raw_scale[left] if abs(s - left) <= abs(right - s) else raw_scale[right]
 
 
 @numba.njit(nogil=True, cache=True)
 def _update_dirty_seg_scales_nb(
-    data: np.ndarray,
-    window: np.ndarray,
-    dirty: np.ndarray,
-    raw_scale: np.ndarray,
-    raw_ok: np.ndarray,
-    filled_scale: np.ndarray,
-    seg_n: int,
-    pad_lo: int,
-    min_count: int,
+    data: np.ndarray, window: np.ndarray, dirty: np.ndarray, raw_scale: np.ndarray, raw_ok: np.ndarray,
+    filled_scale: np.ndarray, seg_n: int, pad_lo: int, min_count: int,
 ) -> None:
-    n_segs = raw_scale.size
     buf = np.empty(seg_n, dtype=np.float64)
     any_dirty = False
-    for s in range(n_segs):
+    for s in range(raw_scale.size):
         if dirty[s]:
-            sc, ok = _compute_one_seg_scale_nb(data, window, s, seg_n, pad_lo, min_count, buf)
-            raw_scale[s] = sc
-            raw_ok[s] = ok
+            raw_scale[s], raw_ok[s] = _compute_one_seg_scale_nb(data, window, s, seg_n, pad_lo, min_count, buf)
             dirty[s] = False
             any_dirty = True
     if any_dirty:
@@ -486,17 +372,10 @@ def _update_dirty_seg_scales_nb(
 @numba.njit(nogil=True, cache=True)
 def _expand_seg_scale_nb(filled_scale: np.ndarray, seg_n: int, pad_lo: int, out: np.ndarray) -> None:
     n = out.size
-    n_segs = filled_scale.size
-    for s in range(n_segs):
-        i0 = s * seg_n - pad_lo
-        i1 = i0 + seg_n
-        if i0 < 0:
-            i0 = 0
-        if i1 > n:
-            i1 = n
-        val = filled_scale[s]
-        for i in range(i0, i1):
-            out[i] = val
+    for s in range(filled_scale.size):
+        i0 = max(0, s * seg_n - pad_lo)
+        i1 = min(n, s * seg_n - pad_lo + seg_n)
+        out[i0:i1] = filled_scale[s]
 
 
 @numba.njit(nogil=True, cache=True)
@@ -504,784 +383,100 @@ def _zero_ranges_nb(
     data: np.ndarray, window: np.ndarray, mask: np.ndarray, starts: np.ndarray, stops: np.ndarray
 ) -> None:
     for r in range(starts.size):
-        a = starts[r]
-        b = stops[r]
+        a, b = starts[r], stops[r]
         data[a:b] = 0.0
         window[a:b] = 0.0
         mask[a:b] = False
 
 
 @numba.njit(nogil=True, cache=True)
-def _mark_dirty_ranges_nb(
-    dirty: np.ndarray, starts: np.ndarray, stops: np.ndarray, seg_n: int, pad_lo: int
-) -> None:
+def _mark_dirty_ranges_nb(dirty: np.ndarray, starts: np.ndarray, stops: np.ndarray, seg_n: int, pad_lo: int) -> None:
     n_segs = dirty.size
     for r in range(starts.size):
-        a = starts[r]
-        b = stops[r]
+        a, b = starts[r], stops[r]
         if b > a:
-            s0 = (a + pad_lo) // seg_n
-            s1 = (b - 1 + pad_lo) // seg_n
-            if s0 < 0:
-                s0 = 0
-            if s1 >= n_segs:
-                s1 = n_segs - 1
-            for s in range(s0, s1 + 1):
-                dirty[s] = True
+            s0 = max(0, (a + pad_lo) // seg_n)
+            s1 = min(n_segs - 1, (b - 1 + pad_lo) // seg_n)
+            dirty[s0 : s1 + 1] = True
 
 
 @numba.njit(nogil=True, cache=True)
-def _narrowband_veto_sample_scale_nb(
-    data: np.ndarray,
-    window: np.ndarray,
-    scale: np.ndarray,
-    extent: float,
-    seed: float,
-    pad: int,
-    max_nb: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
-    n = data.size
-    out_a = np.empty(max_nb, dtype=np.int64)
-    out_b = np.empty(max_nb, dtype=np.int64)
-    out_pk = np.empty(max_nb, dtype=np.float64)
-    n_out = 0
-    overflow = False
+def _veto_scan_nb(
+    data: np.ndarray, window: np.ndarray, scale: np.ndarray, seg_n: int, pad_lo: int,
+    do_nb: bool, extent: float, seed: float, pad: int,
+    W_arr: np.ndarray, step_arr: np.ndarray, pre_thr_arr: np.ndarray, min_live: float,
+    R: int, max_nb: int, max_cand: int,
+):
+    """Unified NRT-free single-pass narrowband and multi-scale L1 ring-buffer excess-power scan.
 
-    in_run = False
-    run_start = 0
-    run_peak = 0.0
+    When *seg_n* > 0, *scale* holds per-segment variances aligned to ``seg_n``/``pad_lo``;
+    otherwise *scale* holds per-sample variances of length ``data.size``.
+    When both *do_nb* and ``W_arr.size > 0`` are active, excess-power scanning runs
+    speculatively and stops automatically if any narrowband hit is confirmed.
+    """
+    n, M = data.size, W_arr.size
+    per_sample = seg_n <= 0
+    n_chunks = 1 if per_sample else scale.size
 
-    for i in range(n):
-        if window[i] > 0:
-            x = data[i]
-            z = (x * x) / scale[i]
-        else:
-            z = 0.0
-        if z > extent:
-            if not in_run:
-                in_run = True
-                run_start = i
-                run_peak = z
-            elif z > run_peak:
-                run_peak = z
-        elif in_run:
-            if run_peak > seed:
-                a2 = 0 if run_start - pad < 0 else run_start - pad
-                b2 = n if i + pad > n else i + pad
-                if n_out > 0 and a2 <= out_b[n_out - 1]:
-                    if b2 > out_b[n_out - 1]:
-                        out_b[n_out - 1] = b2
-                    if run_peak > out_pk[n_out - 1]:
-                        out_pk[n_out - 1] = run_peak
-                elif n_out < max_nb:
-                    out_a[n_out] = a2
-                    out_b[n_out] = b2
-                    out_pk[n_out] = run_peak
-                    n_out += 1
-                else:
-                    overflow = True
-            in_run = False
-
-    if in_run and run_peak > seed:
-        a2 = 0 if run_start - pad < 0 else run_start - pad
-        b2 = n
-        if n_out > 0 and a2 <= out_b[n_out - 1]:
-            if b2 > out_b[n_out - 1]:
-                out_b[n_out - 1] = b2
-            if run_peak > out_pk[n_out - 1]:
-                out_pk[n_out - 1] = run_peak
-        elif n_out < max_nb:
-            out_a[n_out] = a2
-            out_b[n_out] = b2
-            out_pk[n_out] = run_peak
-            n_out += 1
-        else:
-            overflow = True
-
-    if overflow:
-        return out_a[:0], out_b[:0], out_pk[:0], True
-    return out_a[:n_out].copy(), out_b[:n_out].copy(), out_pk[:n_out].copy(), False
-
-
-@numba.njit(nogil=True, cache=True)
-def _ep_scan_sample_scale_nb(
-    data: np.ndarray,
-    window: np.ndarray,
-    scale: np.ndarray,
-    W_arr: np.ndarray,
-    step_arr: np.ndarray,
-    pre_thr_arr: np.ndarray,
-    min_live: float,
-    R: int,
-    max_cand: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
-    """NRT-free multi-scale L1 ring-buffer prefix-sum scan for standalone excess_power_veto."""
-    n = data.size
-    M = W_arr.size
-    n_ok = np.zeros(M, dtype=np.int64)
-    min_k = np.empty(M, dtype=np.float64)
-    pre_mul = np.empty(M, dtype=np.float64)
-    next_end = np.empty(M, dtype=np.int64)
-    for m in range(M):
-        min_k[m] = min_live * W_arr[m]
-        pre_mul[m] = pre_thr_arr[m] * (1.0 - 1e-12)
-        next_end[m] = W_arr[m]
-
-    mask_R = R - 1
-    ring_cz = np.empty(R, dtype=np.float64)
-    ring_cl = np.empty(R, dtype=np.int64)
-    ring_cz[0] = 0.0
-    ring_cl[0] = 0
-    acc_z = 0.0
-    acc_l = 0
-
-    cand_s = np.empty(max_cand, dtype=np.int64)
-    cand_a = np.empty(max_cand, dtype=np.int64)
-    cand_k = np.empty(max_cand, dtype=np.int64)
-    cand_m = np.empty(max_cand, dtype=np.float64)
-    n_cand = 0
-    overflow = False
-
-    if M <= 4:
-        never = n + 2
-        W0 = W_arr[0] if M > 0 else 2
-        W1 = W_arr[1] if M > 1 else 2
-        W2 = W_arr[2] if M > 2 else 2
-        W3 = W_arr[3] if M > 3 else 2
-        st0 = step_arr[0] if M > 0 else 1
-        st1 = step_arr[1] if M > 1 else 1
-        st2 = step_arr[2] if M > 2 else 1
-        st3 = step_arr[3] if M > 3 else 1
-        mk0 = min_k[0] if M > 0 else 0.0
-        mk1 = min_k[1] if M > 1 else 0.0
-        mk2 = min_k[2] if M > 2 else 0.0
-        mk3 = min_k[3] if M > 3 else 0.0
-        pt0 = pre_thr_arr[0] if M > 0 else 0.0
-        pt1 = pre_thr_arr[1] if M > 1 else 0.0
-        pt2 = pre_thr_arr[2] if M > 2 else 0.0
-        pt3 = pre_thr_arr[3] if M > 3 else 0.0
-        pm0 = pre_mul[0] if M > 0 else 0.0
-        pm1 = pre_mul[1] if M > 1 else 0.0
-        pm2 = pre_mul[2] if M > 2 else 0.0
-        pm3 = pre_mul[3] if M > 3 else 0.0
-        ne0 = W0 if M > 0 else never
-        ne1 = W1 if M > 1 else never
-        ne2 = W2 if M > 2 else never
-        ne3 = W3 if M > 3 else never
-        ok0 = ok1 = ok2 = ok3 = 0
-
-        for i in range(n):
-            if window[i] > 0:
-                x = data[i]
-                acc_z = acc_z + (x * x) / scale[i]
-                acc_l += 1
-            ip1 = i + 1
-            slot = ip1 & mask_R
-            ring_cz[slot] = acc_z
-            ring_cl[slot] = acc_l
-            if ip1 == ne0:
-                a = ip1 - W0
-                sa = a & mask_R
-                k = acc_l - ring_cl[sa]
-                if k >= mk0:
-                    ok0 += 1
-                    denom = k if k > 1 else 1
-                    dz = acc_z - ring_cz[sa]
-                    if dz > pm0 * denom:
-                        mv = dz / denom
-                        if mv > pt0:
-                            if n_cand < max_cand:
-                                cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = 0, a, k, mv
-                                n_cand += 1
-                            else:
-                                overflow = True
-                ne0 += st0
-            if ip1 == ne1:
-                a = ip1 - W1
-                sa = a & mask_R
-                k = acc_l - ring_cl[sa]
-                if k >= mk1:
-                    ok1 += 1
-                    denom = k if k > 1 else 1
-                    dz = acc_z - ring_cz[sa]
-                    if dz > pm1 * denom:
-                        mv = dz / denom
-                        if mv > pt1:
-                            if n_cand < max_cand:
-                                cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = 1, a, k, mv
-                                n_cand += 1
-                            else:
-                                overflow = True
-                ne1 += st1
-            if ip1 == ne2:
-                a = ip1 - W2
-                sa = a & mask_R
-                k = acc_l - ring_cl[sa]
-                if k >= mk2:
-                    ok2 += 1
-                    denom = k if k > 1 else 1
-                    dz = acc_z - ring_cz[sa]
-                    if dz > pm2 * denom:
-                        mv = dz / denom
-                        if mv > pt2:
-                            if n_cand < max_cand:
-                                cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = 2, a, k, mv
-                                n_cand += 1
-                            else:
-                                overflow = True
-                ne2 += st2
-            if ip1 == ne3:
-                a = ip1 - W3
-                sa = a & mask_R
-                k = acc_l - ring_cl[sa]
-                if k >= mk3:
-                    ok3 += 1
-                    denom = k if k > 1 else 1
-                    dz = acc_z - ring_cz[sa]
-                    if dz > pm3 * denom:
-                        mv = dz / denom
-                        if mv > pt3:
-                            if n_cand < max_cand:
-                                cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = 3, a, k, mv
-                                n_cand += 1
-                            else:
-                                overflow = True
-                ne3 += st3
-        if M > 0:
-            n_ok[0] = ok0
-        if M > 1:
-            n_ok[1] = ok1
-        if M > 2:
-            n_ok[2] = ok2
-        if M > 3:
-            n_ok[3] = ok3
-    else:
-        for i in range(n):
-            if window[i] > 0:
-                x = data[i]
-                acc_z = acc_z + (x * x) / scale[i]
-                acc_l += 1
-            ip1 = i + 1
-            slot = ip1 & mask_R
-            ring_cz[slot] = acc_z
-            ring_cl[slot] = acc_l
-            for m in range(M):
-                if ip1 == next_end[m]:
-                    W_m = W_arr[m]
-                    a = ip1 - W_m
-                    slot_a = a & mask_R
-                    k = acc_l - ring_cl[slot_a]
-                    if k >= min_k[m]:
-                        n_ok[m] += 1
-                        denom = k if k > 1 else 1
-                        dz = acc_z - ring_cz[slot_a]
-                        if dz > pre_mul[m] * denom:
-                            mean_val = dz / denom
-                            if mean_val > pre_thr_arr[m]:
-                                if n_cand < max_cand:
-                                    cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = m, a, k, mean_val
-                                    n_cand += 1
-                                else:
-                                    overflow = True
-                    next_end[m] += step_arr[m]
-
-    if overflow:
-        return n_ok, cand_s[:0], cand_a[:0], cand_k[:0], cand_m[:0], True
-    return (
-        n_ok,
-        cand_s[:n_cand].copy(),
-        cand_a[:n_cand].copy(),
-        cand_k[:n_cand].copy(),
-        cand_m[:n_cand].copy(),
-        False,
-    )
-
-
-@numba.njit(nogil=True, cache=True)
-def _ep_scan_seg_scale_nb(
-    data: np.ndarray,
-    window: np.ndarray,
-    filled_seg_scale: np.ndarray,
-    seg_n: int,
-    pad_lo: int,
-    W_arr: np.ndarray,
-    step_arr: np.ndarray,
-    pre_thr_arr: np.ndarray,
-    min_live: float,
-    R: int,
-    max_cand: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
-    """NRT-free multi-scale L1 ring-buffer scan using segment-level scales (unrolled for M <= 4)."""
-    n = data.size
-    n_segs = filled_seg_scale.size
-    M = W_arr.size
-    n_ok = np.zeros(M, dtype=np.int64)
-    min_k = np.empty(M, dtype=np.float64)
-    pre_mul = np.empty(M, dtype=np.float64)
-    next_end = np.empty(M, dtype=np.int64)
-    for m in range(M):
-        min_k[m] = min_live * W_arr[m]
-        pre_mul[m] = pre_thr_arr[m] * (1.0 - 1e-12)
-        next_end[m] = W_arr[m]
-
-    mask_R = R - 1
-    ring_cz = np.empty(R, dtype=np.float64)
-    ring_cl = np.empty(R, dtype=np.int64)
-    ring_cz[0] = 0.0
-    ring_cl[0] = 0
-    acc_z = 0.0
-    acc_l = 0
-
-    cand_s = np.empty(max_cand, dtype=np.int64)
-    cand_a = np.empty(max_cand, dtype=np.int64)
-    cand_k = np.empty(max_cand, dtype=np.int64)
-    cand_m = np.empty(max_cand, dtype=np.float64)
-    n_cand = 0
-    overflow = False
-
-    if M <= 4:
-        never = n + 2
-        W0 = W_arr[0] if M > 0 else 2
-        W1 = W_arr[1] if M > 1 else 2
-        W2 = W_arr[2] if M > 2 else 2
-        W3 = W_arr[3] if M > 3 else 2
-        st0 = step_arr[0] if M > 0 else 1
-        st1 = step_arr[1] if M > 1 else 1
-        st2 = step_arr[2] if M > 2 else 1
-        st3 = step_arr[3] if M > 3 else 1
-        mk0 = min_k[0] if M > 0 else 0.0
-        mk1 = min_k[1] if M > 1 else 0.0
-        mk2 = min_k[2] if M > 2 else 0.0
-        mk3 = min_k[3] if M > 3 else 0.0
-        pt0 = pre_thr_arr[0] if M > 0 else 0.0
-        pt1 = pre_thr_arr[1] if M > 1 else 0.0
-        pt2 = pre_thr_arr[2] if M > 2 else 0.0
-        pt3 = pre_thr_arr[3] if M > 3 else 0.0
-        pm0 = pre_mul[0] if M > 0 else 0.0
-        pm1 = pre_mul[1] if M > 1 else 0.0
-        pm2 = pre_mul[2] if M > 2 else 0.0
-        pm3 = pre_mul[3] if M > 3 else 0.0
-        ne0 = W0 if M > 0 else never
-        ne1 = W1 if M > 1 else never
-        ne2 = W2 if M > 2 else never
-        ne3 = W3 if M > 3 else never
-        ok0 = ok1 = ok2 = ok3 = 0
-
-        for s in range(n_segs):
-            i0 = s * seg_n - pad_lo
-            i1 = i0 + seg_n
-            if i0 < 0:
-                i0 = 0
-            if i1 > n:
-                i1 = n
-            sc = filled_seg_scale[s]
-            for i in range(i0, i1):
-                if window[i] > 0:
-                    x = data[i]
-                    acc_z = acc_z + (x * x) / sc
-                    acc_l += 1
-                ip1 = i + 1
-                slot = ip1 & mask_R
-                ring_cz[slot] = acc_z
-                ring_cl[slot] = acc_l
-                if ip1 == ne0:
-                    a = ip1 - W0
-                    sa = a & mask_R
-                    k = acc_l - ring_cl[sa]
-                    if k >= mk0:
-                        ok0 += 1
-                        denom = k if k > 1 else 1
-                        dz = acc_z - ring_cz[sa]
-                        if dz > pm0 * denom:
-                            mv = dz / denom
-                            if mv > pt0:
-                                if n_cand < max_cand:
-                                    cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = 0, a, k, mv
-                                    n_cand += 1
-                                else:
-                                    overflow = True
-                    ne0 += st0
-                if ip1 == ne1:
-                    a = ip1 - W1
-                    sa = a & mask_R
-                    k = acc_l - ring_cl[sa]
-                    if k >= mk1:
-                        ok1 += 1
-                        denom = k if k > 1 else 1
-                        dz = acc_z - ring_cz[sa]
-                        if dz > pm1 * denom:
-                            mv = dz / denom
-                            if mv > pt1:
-                                if n_cand < max_cand:
-                                    cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = 1, a, k, mv
-                                    n_cand += 1
-                                else:
-                                    overflow = True
-                    ne1 += st1
-                if ip1 == ne2:
-                    a = ip1 - W2
-                    sa = a & mask_R
-                    k = acc_l - ring_cl[sa]
-                    if k >= mk2:
-                        ok2 += 1
-                        denom = k if k > 1 else 1
-                        dz = acc_z - ring_cz[sa]
-                        if dz > pm2 * denom:
-                            mv = dz / denom
-                            if mv > pt2:
-                                if n_cand < max_cand:
-                                    cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = 2, a, k, mv
-                                    n_cand += 1
-                                else:
-                                    overflow = True
-                    ne2 += st2
-                if ip1 == ne3:
-                    a = ip1 - W3
-                    sa = a & mask_R
-                    k = acc_l - ring_cl[sa]
-                    if k >= mk3:
-                        ok3 += 1
-                        denom = k if k > 1 else 1
-                        dz = acc_z - ring_cz[sa]
-                        if dz > pm3 * denom:
-                            mv = dz / denom
-                            if mv > pt3:
-                                if n_cand < max_cand:
-                                    cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = 3, a, k, mv
-                                    n_cand += 1
-                                else:
-                                    overflow = True
-                    ne3 += st3
-        if M > 0:
-            n_ok[0] = ok0
-        if M > 1:
-            n_ok[1] = ok1
-        if M > 2:
-            n_ok[2] = ok2
-        if M > 3:
-            n_ok[3] = ok3
-    else:
-        for s in range(n_segs):
-            i0 = s * seg_n - pad_lo
-            i1 = i0 + seg_n
-            if i0 < 0:
-                i0 = 0
-            if i1 > n:
-                i1 = n
-            sc = filled_seg_scale[s]
-            for i in range(i0, i1):
-                if window[i] > 0:
-                    x = data[i]
-                    acc_z = acc_z + (x * x) / sc
-                    acc_l += 1
-                ip1 = i + 1
-                slot = ip1 & mask_R
-                ring_cz[slot] = acc_z
-                ring_cl[slot] = acc_l
-                for m in range(M):
-                    if ip1 == next_end[m]:
-                        W_m = W_arr[m]
-                        a = ip1 - W_m
-                        sa = a & mask_R
-                        k = acc_l - ring_cl[sa]
-                        if k >= min_k[m]:
-                            n_ok[m] += 1
-                            denom = k if k > 1 else 1
-                            dz = acc_z - ring_cz[sa]
-                            if dz > pre_mul[m] * denom:
-                                mv = dz / denom
-                                if mv > pre_thr_arr[m]:
-                                    if n_cand < max_cand:
-                                        cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = m, a, k, mv
-                                        n_cand += 1
-                                    else:
-                                        overflow = True
-                        next_end[m] += step_arr[m]
-
-    if overflow:
-        return n_ok, cand_s[:0], cand_a[:0], cand_k[:0], cand_m[:0], True
-    return (
-        n_ok,
-        cand_s[:n_cand].copy(),
-        cand_a[:n_cand].copy(),
-        cand_k[:n_cand].copy(),
-        cand_m[:n_cand].copy(),
-        False,
-    )
-
-
-@numba.njit(nogil=True, cache=True)
-def _fused_nb_ep_seg_scale_nb(
-    data: np.ndarray,
-    window: np.ndarray,
-    filled_seg_scale: np.ndarray,
-    seg_n: int,
-    pad_lo: int,
-    extent: float,
-    seed: float,
-    pad: int,
-    W_arr: np.ndarray,
-    step_arr: np.ndarray,
-    pre_thr_arr: np.ndarray,
-    min_live: float,
-    R: int,
-    max_nb: int,
-    max_cand: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, bool]:
-    """Single NRT-free DDR4 pass fusing narrowband_veto with speculative multi-scale excess_power_veto."""
-    n = data.size
-    n_segs = filled_seg_scale.size
-    M = W_arr.size
-
-    nb_a = np.empty(max_nb, dtype=np.int64)
-    nb_b = np.empty(max_nb, dtype=np.int64)
-    nb_pk = np.empty(max_nb, dtype=np.float64)
-    n_nb = 0
-    nb_overflow = False
-    in_run = False
-    run_start = 0
-    run_peak = 0.0
+    nb_a = np.empty(max_nb if do_nb else 0, dtype=np.int64)
+    nb_b = np.empty(max_nb if do_nb else 0, dtype=np.int64)
+    nb_pk = np.empty(max_nb if do_nb else 0, dtype=np.float64)
+    n_nb, nb_ovf = 0, False
+    in_run, run_start, run_peak = False, 0, 0.0
 
     ep_active = M > 0
     n_ok = np.zeros(M, dtype=np.int64)
     min_k = np.empty(M, dtype=np.float64)
     pre_mul = np.empty(M, dtype=np.float64)
     next_end = np.empty(M, dtype=np.int64)
+    never = n + 2
+    next_any = never
     for m in range(M):
-        min_k[m] = min_live * W_arr[m]
+        W_m = W_arr[m]
+        min_k[m] = min_live * W_m
         pre_mul[m] = pre_thr_arr[m] * (1.0 - 1e-12)
-        next_end[m] = W_arr[m]
+        next_end[m] = W_m
+        if W_m < next_any:
+            next_any = W_m
 
     mask_R = R - 1
-    ring_cz = np.empty(R, dtype=np.float64)
-    ring_cl = np.empty(R, dtype=np.int64)
-    ring_cz[0] = 0.0
-    ring_cl[0] = 0
-    acc_z = 0.0
-    acc_l = 0
+    ring_cz = np.empty(R if ep_active else 1, dtype=np.float64)
+    ring_cl = np.empty(R if ep_active else 1, dtype=np.int64)
+    ring_cz[0], ring_cl[0] = 0.0, 0
+    acc_z, acc_l = 0.0, 0
 
-    cand_s = np.empty(max_cand, dtype=np.int64)
-    cand_a = np.empty(max_cand, dtype=np.int64)
-    cand_k = np.empty(max_cand, dtype=np.int64)
-    cand_m = np.empty(max_cand, dtype=np.float64)
-    n_cand = 0
-    cand_overflow = False
+    cand_s = np.empty(max_cand if ep_active else 0, dtype=np.int64)
+    cand_a = np.empty(max_cand if ep_active else 0, dtype=np.int64)
+    cand_k = np.empty(max_cand if ep_active else 0, dtype=np.int64)
+    cand_m = np.empty(max_cand if ep_active else 0, dtype=np.float64)
+    n_cand, cand_ovf = 0, False
 
-    if M <= 4:
-        never = n + 2
-        W0 = W_arr[0] if M > 0 else 2
-        W1 = W_arr[1] if M > 1 else 2
-        W2 = W_arr[2] if M > 2 else 2
-        W3 = W_arr[3] if M > 3 else 2
-        st0 = step_arr[0] if M > 0 else 1
-        st1 = step_arr[1] if M > 1 else 1
-        st2 = step_arr[2] if M > 2 else 1
-        st3 = step_arr[3] if M > 3 else 1
-        mk0 = min_k[0] if M > 0 else 0.0
-        mk1 = min_k[1] if M > 1 else 0.0
-        mk2 = min_k[2] if M > 2 else 0.0
-        mk3 = min_k[3] if M > 3 else 0.0
-        pt0 = pre_thr_arr[0] if M > 0 else 0.0
-        pt1 = pre_thr_arr[1] if M > 1 else 0.0
-        pt2 = pre_thr_arr[2] if M > 2 else 0.0
-        pt3 = pre_thr_arr[3] if M > 3 else 0.0
-        pm0 = pre_mul[0] if M > 0 else 0.0
-        pm1 = pre_mul[1] if M > 1 else 0.0
-        pm2 = pre_mul[2] if M > 2 else 0.0
-        pm3 = pre_mul[3] if M > 3 else 0.0
-        ne0 = W0 if M > 0 else never
-        ne1 = W1 if M > 1 else never
-        ne2 = W2 if M > 2 else never
-        ne3 = W3 if M > 3 else never
-        ok0 = ok1 = ok2 = ok3 = 0
+    for s in range(n_chunks):
+        if per_sample:
+            i0, i1, seg_sc = 0, n, 1.0
+        else:
+            i0 = max(0, s * seg_n - pad_lo)
+            i1 = min(n, s * seg_n - pad_lo + seg_n)
+            seg_sc = scale[s]
 
-        for s in range(n_segs):
-            i0 = s * seg_n - pad_lo
-            i1 = i0 + seg_n
-            if i0 < 0:
-                i0 = 0
-            if i1 > n:
-                i1 = n
-            sc = filled_seg_scale[s]
-            if ep_active:
-                for i in range(i0, i1):
-                    if window[i] > 0:
-                        x = data[i]
-                        z = (x * x) / sc
-                        live_i = 1
-                    else:
-                        z = 0.0
-                        live_i = 0
-
-                    if z > extent:
-                        if not in_run:
-                            in_run = True
-                            run_start = i
-                            run_peak = z
-                        elif z > run_peak:
-                            run_peak = z
-                    elif in_run:
-                        if run_peak > seed:
-                            a2 = 0 if run_start - pad < 0 else run_start - pad
-                            b2 = n if i + pad > n else i + pad
-                            if n_nb > 0 and a2 <= nb_b[n_nb - 1]:
-                                if b2 > nb_b[n_nb - 1]:
-                                    nb_b[n_nb - 1] = b2
-                                if run_peak > nb_pk[n_nb - 1]:
-                                    nb_pk[n_nb - 1] = run_peak
-                            elif n_nb < max_nb:
-                                nb_a[n_nb], nb_b[n_nb], nb_pk[n_nb] = a2, b2, run_peak
-                                n_nb += 1
-                            else:
-                                nb_overflow = True
-                            ep_active = False
-                        in_run = False
-
-                    if ep_active:
-                        if live_i:
-                            acc_z = acc_z + z
-                            acc_l += 1
-                        ip1 = i + 1
-                        slot = ip1 & mask_R
-                        ring_cz[slot] = acc_z
-                        ring_cl[slot] = acc_l
-
-                        if ip1 == ne0:
-                            a = ip1 - W0
-                            sa = a & mask_R
-                            k = acc_l - ring_cl[sa]
-                            if k >= mk0:
-                                ok0 += 1
-                                denom = k if k > 1 else 1
-                                dz = acc_z - ring_cz[sa]
-                                if dz > pm0 * denom:
-                                    mv = dz / denom
-                                    if mv > pt0:
-                                        if n_cand < max_cand:
-                                            cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = 0, a, k, mv
-                                            n_cand += 1
-                                        else:
-                                            cand_overflow = True
-                            ne0 += st0
-                        if ip1 == ne1:
-                            a = ip1 - W1
-                            sa = a & mask_R
-                            k = acc_l - ring_cl[sa]
-                            if k >= mk1:
-                                ok1 += 1
-                                denom = k if k > 1 else 1
-                                dz = acc_z - ring_cz[sa]
-                                if dz > pm1 * denom:
-                                    mv = dz / denom
-                                    if mv > pt1:
-                                        if n_cand < max_cand:
-                                            cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = 1, a, k, mv
-                                            n_cand += 1
-                                        else:
-                                            cand_overflow = True
-                            ne1 += st1
-                        if ip1 == ne2:
-                            a = ip1 - W2
-                            sa = a & mask_R
-                            k = acc_l - ring_cl[sa]
-                            if k >= mk2:
-                                ok2 += 1
-                                denom = k if k > 1 else 1
-                                dz = acc_z - ring_cz[sa]
-                                if dz > pm2 * denom:
-                                    mv = dz / denom
-                                    if mv > pt2:
-                                        if n_cand < max_cand:
-                                            cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = 2, a, k, mv
-                                            n_cand += 1
-                                        else:
-                                            cand_overflow = True
-                            ne2 += st2
-                        if ip1 == ne3:
-                            a = ip1 - W3
-                            sa = a & mask_R
-                            k = acc_l - ring_cl[sa]
-                            if k >= mk3:
-                                ok3 += 1
-                                denom = k if k > 1 else 1
-                                dz = acc_z - ring_cz[sa]
-                                if dz > pm3 * denom:
-                                    mv = dz / denom
-                                    if mv > pt3:
-                                        if n_cand < max_cand:
-                                            cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = 3, a, k, mv
-                                            n_cand += 1
-                                        else:
-                                            cand_overflow = True
-                            ne3 += st3
+        for i in range(i0, i1):
+            if window[i] > 0:
+                x = data[i]
+                z = (x * x) / (scale[i] if per_sample else seg_sc)
+                live_i = 1
             else:
-                # Pure narrowband-only fast path once an earlier segment had a narrowband hit
-                for i in range(i0, i1):
-                    if window[i] > 0:
-                        x = data[i]
-                        z = (x * x) / sc
-                    else:
-                        z = 0.0
-                    if z > extent:
-                        if not in_run:
-                            in_run = True
-                            run_start = i
-                            run_peak = z
-                        elif z > run_peak:
-                            run_peak = z
-                    elif in_run:
-                        if run_peak > seed:
-                            a2 = 0 if run_start - pad < 0 else run_start - pad
-                            b2 = n if i + pad > n else i + pad
-                            if n_nb > 0 and a2 <= nb_b[n_nb - 1]:
-                                if b2 > nb_b[n_nb - 1]:
-                                    nb_b[n_nb - 1] = b2
-                                if run_peak > nb_pk[n_nb - 1]:
-                                    nb_pk[n_nb - 1] = run_peak
-                            elif n_nb < max_nb:
-                                nb_a[n_nb], nb_b[n_nb], nb_pk[n_nb] = a2, b2, run_peak
-                                n_nb += 1
-                            else:
-                                nb_overflow = True
-                        in_run = False
+                z, live_i = 0.0, 0
 
-        if M > 0:
-            n_ok[0] = ok0
-        if M > 1:
-            n_ok[1] = ok1
-        if M > 2:
-            n_ok[2] = ok2
-        if M > 3:
-            n_ok[3] = ok3
-    else:
-        for s in range(n_segs):
-            i0 = s * seg_n - pad_lo
-            i1 = i0 + seg_n
-            if i0 < 0:
-                i0 = 0
-            if i1 > n:
-                i1 = n
-            sc = filled_seg_scale[s]
-            for i in range(i0, i1):
-                if window[i] > 0:
-                    x = data[i]
-                    z = (x * x) / sc
-                    live_i = 1
-                else:
-                    z = 0.0
-                    live_i = 0
-
+            if do_nb:
                 if z > extent:
                     if not in_run:
-                        in_run = True
-                        run_start = i
-                        run_peak = z
+                        in_run, run_start, run_peak = True, i, z
                     elif z > run_peak:
                         run_peak = z
                 elif in_run:
                     if run_peak > seed:
-                        a2 = 0 if run_start - pad < 0 else run_start - pad
-                        b2 = n if i + pad > n else i + pad
+                        a2 = max(0, run_start - pad)
+                        b2 = min(n, i + pad)
                         if n_nb > 0 and a2 <= nb_b[n_nb - 1]:
                             if b2 > nb_b[n_nb - 1]:
                                 nb_b[n_nb - 1] = b2
@@ -1291,20 +486,22 @@ def _fused_nb_ep_seg_scale_nb(
                             nb_a[n_nb], nb_b[n_nb], nb_pk[n_nb] = a2, b2, run_peak
                             n_nb += 1
                         else:
-                            nb_overflow = True
+                            nb_ovf = True
                         ep_active = False
                     in_run = False
 
-                if ep_active:
-                    if live_i:
-                        acc_z = acc_z + z
-                        acc_l += 1
-                    ip1 = i + 1
-                    slot = ip1 & mask_R
-                    ring_cz[slot] = acc_z
-                    ring_cl[slot] = acc_l
+            if ep_active:
+                if live_i:
+                    acc_z = acc_z + z
+                    acc_l += 1
+                ip1 = i + 1
+                slot = ip1 & mask_R
+                ring_cz[slot], ring_cl[slot] = acc_z, acc_l
+                if ip1 == next_any:
+                    next_any = never
                     for m in range(M):
-                        if ip1 == next_end[m]:
+                        ne = next_end[m]
+                        if ip1 == ne:
                             W_m = W_arr[m]
                             a = ip1 - W_m
                             sa = a & mask_R
@@ -1320,47 +517,30 @@ def _fused_nb_ep_seg_scale_nb(
                                             cand_s[n_cand], cand_a[n_cand], cand_k[n_cand], cand_m[n_cand] = m, a, k, mv
                                             n_cand += 1
                                         else:
-                                            cand_overflow = True
-                            next_end[m] += step_arr[m]
+                                            cand_ovf = True
+                            ne += step_arr[m]
+                            next_end[m] = ne
+                        if ne < next_any:
+                            next_any = ne
 
-    if in_run and run_peak > seed:
-        a2 = 0 if run_start - pad < 0 else run_start - pad
-        b2 = n
+    if do_nb and in_run and run_peak > seed:
+        a2 = max(0, run_start - pad)
         if n_nb > 0 and a2 <= nb_b[n_nb - 1]:
-            if b2 > nb_b[n_nb - 1]:
-                nb_b[n_nb - 1] = b2
+            if n > nb_b[n_nb - 1]:
+                nb_b[n_nb - 1] = n
             if run_peak > nb_pk[n_nb - 1]:
                 nb_pk[n_nb - 1] = run_peak
         elif n_nb < max_nb:
-            nb_a[n_nb], nb_b[n_nb], nb_pk[n_nb] = a2, b2, run_peak
+            nb_a[n_nb], nb_b[n_nb], nb_pk[n_nb] = a2, n, run_peak
             n_nb += 1
         else:
-            nb_overflow = True
+            nb_ovf = True
 
-    if nb_overflow or cand_overflow:
-        return (
-            nb_a[:0],
-            nb_b[:0],
-            nb_pk[:0],
-            n_ok,
-            cand_s[:0],
-            cand_a[:0],
-            cand_k[:0],
-            cand_m[:0],
-            nb_overflow,
-            cand_overflow,
-        )
+    if nb_ovf or cand_ovf:
+        return nb_a[:0], nb_b[:0], nb_pk[:0], n_ok, cand_s[:0], cand_a[:0], cand_k[:0], cand_m[:0], nb_ovf, cand_ovf
     return (
-        nb_a[:n_nb].copy(),
-        nb_b[:n_nb].copy(),
-        nb_pk[:n_nb].copy(),
-        n_ok,
-        cand_s[:n_cand].copy(),
-        cand_a[:n_cand].copy(),
-        cand_k[:n_cand].copy(),
-        cand_m[:n_cand].copy(),
-        False,
-        False,
+        nb_a[:n_nb].copy(), nb_b[:n_nb].copy(), nb_pk[:n_nb].copy(), n_ok,
+        cand_s[:n_cand].copy(), cand_a[:n_cand].copy(), cand_k[:n_cand].copy(), cand_m[:n_cand].copy(), False, False,
     )
 
 
@@ -1390,27 +570,10 @@ def _dist_to_true_nb(mask_bool: np.ndarray) -> np.ndarray:
 
 
 @numba.njit(nogil=True, cache=True)
-def _taper_segment_nb(strain: np.ndarray, i0: int, win: np.ndarray, out: np.ndarray) -> None:
-    nper = win.size
-    for j in range(nper):
-        out[j] = np.float64(strain[i0 + j]) * win[j]
-
-
-@numba.njit(nogil=True, cache=True)
 def _accum_psd_nb(F: np.ndarray, scale: float, total: np.ndarray) -> None:
     for j in range(F.size):
         c = F[j]
-        re = c.real
-        im = c.imag
-        total[j] += (re * re + im * im) * scale
-
-
-@numba.njit(nogil=True, cache=True)
-def _is_nondecreasing_nb(arr: np.ndarray) -> bool:
-    for i in range(1, arr.size):
-        if not (arr[i] >= arr[i - 1]):
-            return False
-    return True
+        total[j] += (c.real * c.real + c.imag * c.imag) * scale
 
 
 def warmup_numba() -> None:
@@ -1422,45 +585,37 @@ def warmup_numba() -> None:
     d = np.ones(64, dtype=np.float64)
     d[10] = 20.0
     m = np.ones(64, dtype=np.bool_)
-    sc = np.ones(64, dtype=np.float64)
     taper = np.ones(16, dtype=np.float64)
     W_arr = np.array([4, 8, 12, 16], dtype=np.int64)
     step_arr = np.array([1, 2, 3, 4], dtype=np.int64)
     pre_arr = np.array([2.0, 2.0, 2.0, 2.0], dtype=np.float64)
-
-    _running_quantile_nb(d, 3, 0.5)
-    _running_quantile_nb(d, 3, 0.25)
-
     P = np.ones((4, 9), dtype=np.float64)
     F2 = np.ones((4, 9), dtype=np.complex128)
     used = np.array([0, 1, 2, 3], dtype=np.int64)
-    keep_idx = np.array([1, 2, 3, 4, 5, 6, 7, 8], dtype=np.int64)
-    X_batch = np.empty((4, 16), dtype=np.float64)
-    _fill_tapered_batch_nb(d, 0, 16, used, 0, 4, taper, X_batch)
+    keep_idx = np.arange(1, 9, dtype=np.int64)
+
+    _running_quantile_nb(d, 3, 0.5)
+    _running_quantile_nb(d, 3, 0.25)
+    _fill_tapered_batch_nb(d, 0, 16, used, 0, 4, taper, np.empty((4, 16), dtype=np.float64))
     _periodogram_batch_nb(F2, np.ones(4, dtype=np.float64), used, 0, 4, 16.0, P)
     _row_medians_masked_nb(P, keep_idx)
     _row_means_masked_nb(P, keep_idx)
     _dist_to_true_nb(m)
     _accum_psd_nb(F2[0], 1.0, np.zeros(9, dtype=np.float64))
-    _is_nondecreasing_nb(d)
 
+    rng_a, rng_b = np.array([0], dtype=np.int64), np.array([1], dtype=np.int64)
     for w_dtype in (np.float32, np.float64):
         w = np.ones(64, dtype=w_dtype)
-        m_tmp = m.copy()
-        d_tmp = d.copy()
+        m_tmp, d_tmp = m.copy(), d.copy()
+        raw_s, raw_ok, fill_s = np.empty(4, np.float64), np.empty(4, np.bool_), np.empty(4, np.float64)
+        dirty = np.ones(4, dtype=np.bool_)
         _segment_duty_live_nb(w, 0, 4, 16, taper, 16.0)
         _masked_variance_nb(d_tmp, w, m_tmp)
-        raw_s, raw_ok, fill_s = _init_seg_scales_nb(d_tmp, w, 4, 16, 0, 8)
-        dirty = np.ones(4, dtype=np.bool_)
         _update_dirty_seg_scales_nb(d_tmp, w, dirty, raw_s, raw_ok, fill_s, 16, 0, 8)
         _expand_seg_scale_nb(fill_s, 16, 0, np.empty(64, dtype=np.float64))
-        _narrowband_veto_sample_scale_nb(d_tmp, w, sc, 9.0, 25.0, 1, 16)
-        _ep_scan_sample_scale_nb(d_tmp, w, sc, W_arr, step_arr, pre_arr, 0.75, 32, 64)
-        _ep_scan_seg_scale_nb(d_tmp, w, fill_s, 16, 0, W_arr, step_arr, pre_arr, 0.75, 32, 64)
-        _fused_nb_ep_seg_scale_nb(d_tmp, w, fill_s, 16, 0, 9.0, 25.0, 1, W_arr, step_arr, pre_arr, 0.75, 32, 16, 64)
-        _zero_ranges_nb(d_tmp, w, m_tmp, np.array([0], dtype=np.int64), np.array([1], dtype=np.int64))
-        _mark_dirty_ranges_nb(dirty, np.array([0], dtype=np.int64), np.array([1], dtype=np.int64), 16, 0)
-        _taper_segment_nb(w, 0, taper, np.empty(16, dtype=np.float64))
+        _veto_scan_nb(d_tmp, w, fill_s, 16, 0, True, 9.0, 25.0, 1, W_arr, step_arr, pre_arr, 0.75, 32, 16, 64)
+        _zero_ranges_nb(d_tmp, w, m_tmp, rng_a, rng_b)
+        _mark_dirty_ranges_nb(dirty, rng_a, rng_b, 16, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -1488,6 +643,25 @@ class NoiseEstimate:
     line_bins: npt.NDArray[np.bool_] = field(default_factory=lambda: np.zeros(0, dtype=bool))
 
 
+def _flag_runs(
+    out: npt.NDArray[np.bool_], idx: npt.NDArray[np.intp], rel: npt.NDArray[np.float64], ext: float, seed: float
+) -> npt.NDArray[np.bool_]:
+    lab, nlab = ndimage.label(rel > ext)
+    if nlab:
+        peak = ndimage.maximum(rel, lab, index=np.arange(1, nlab + 1))
+        good = np.flatnonzero(peak > seed) + 1
+        out[idx[np.isin(lab, good)]] = True
+    return out
+
+
+def _running_quantile(r: npt.NDArray[np.float64], k: int, q: float = 0.5) -> npt.NDArray[np.float64]:
+    """Quantile *q* of the up to *k* values centred on each element (the window shrinks at the ends)."""
+    r_arr = np.asarray(r, dtype=np.float64)
+    if r_arr.size <= k:
+        return np.full(r_arr.size, float(np.quantile(r_arr, q)))
+    return _running_quantile_nb(r_arr, int(k) // 2, float(q))
+
+
 def find_lines(
     ratio: npt.NDArray[np.float64], usable: npt.NDArray[np.bool_], n_segments: int, params: NoiseParams
 ) -> npt.NDArray[np.bool_]:
@@ -1507,31 +681,11 @@ def find_lines(
     n_seg = int(n_segments)
     # wider baseline for few segments, so its own scatter stays small next to the bins'
     k = min(params.baseline_bins * max(1, int(np.ceil(16 / n_seg))), idx.size) | 1
-    base = _running_median(r, k) / _gamma_median(n_seg)
+    base = _running_quantile(r, k, 0.5) / _gamma_ppf(0.5, n_seg)
     rel = r / np.where(base > 0, base, np.inf)
     seed = _gamma_isf(float(params.line_false_alarm / idx.size), n_seg)
     ext = _gamma_isf(float(params.line_extend_false_alarm), n_seg)
-    hot = rel > ext
-    lab, nlab = ndimage.label(hot)
-    if nlab:
-        peak = ndimage.maximum(rel, lab, index=np.arange(1, nlab + 1))
-        good = np.flatnonzero(peak > seed) + 1
-        out[idx[np.isin(lab, good)]] = True
-    return out
-
-
-def _running_quantile(r: npt.NDArray[np.float64], k: int, q: float = 0.5) -> npt.NDArray[np.float64]:
-    """Quantile *q* of the up to *k* values centred on each element (the window shrinks at the ends)."""
-    r_arr = np.asarray(r, dtype=np.float64)
-    h = int(k) // 2
-    if r_arr.size <= k:
-        return np.full(r_arr.size, float(np.quantile(r_arr, q)))
-    return _running_quantile_nb(r_arr, h, float(q))
-
-
-def _running_median(r: npt.NDArray[np.float64], k: int) -> npt.NDArray[np.float64]:
-    """Median of the up to *k* values centred on each element (the window shrinks at the ends)."""
-    return _running_quantile(r, k, 0.5)
+    return _flag_runs(out, idx, rel, ext, seed)
 
 
 def find_broad_lines(
@@ -1560,17 +714,11 @@ def find_broad_lines(
     r = ratio[idx]
     n_seg = int(n_segments)
     k = min(int(round(params.broad_baseline_hz / df)), idx.size) | 1
-    q25 = _gamma_ppf(0.25, n_seg)
-    base = _running_quantile(r, k, 0.25) / q25
+    base = _running_quantile(r, k, 0.25) / _gamma_ppf(0.25, n_seg)
     rel = r / np.where(base > 0, base, np.inf)
     seed = max(params.broad_min_ratio, _gamma_isf(float(params.line_false_alarm / idx.size), n_seg))
     ext = max(params.broad_extend_ratio, _gamma_isf(float(params.line_extend_false_alarm), n_seg))
-    lab, nlab = ndimage.label(rel > ext)
-    if nlab:
-        peak = ndimage.maximum(rel, lab, index=np.arange(1, nlab + 1))
-        good = np.flatnonzero(peak > seed) + 1
-        out[idx[np.isin(lab, good)]] = True
-    return out
+    return _flag_runs(out, idx, rel, ext, seed)
 
 
 def _weighted_col_mean(P: npt.NDArray[np.float64], sx_u: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
@@ -1618,11 +766,10 @@ def estimate_noise(
         raise ValueError("band too narrow for the noise estimate")
     taper, taper2, t2 = _kaiser_taper(seg_n, float(params.taper_beta))
     halfwidth = int(np.ceil(np.sqrt(1.0 + (params.taper_beta / np.pi) ** 2)))  # main-lobe half-width, bins
+    skirt = np.ones(2 * halfwidth + 1, dtype=bool)
 
     data_arr = np.asarray(data, dtype=np.float64)
-    win_arr = np.asarray(window)
-    if win_arr.dtype not in (np.float32, np.float64):
-        win_arr = np.asarray(win_arr, dtype=np.float64)
+    win_arr = _as_float_array(window)
     mask_arr = np.asarray(mask, dtype=np.bool_)
 
     m_first = int(np.ceil(n0 / seg_n))
@@ -1632,16 +779,14 @@ def estimate_noise(
     if nseg:
         duty, live = _segment_duty_live_nb(win_arr, a0, nseg, seg_n, taper2, t2)
     else:
-        duty = np.zeros(0, dtype=np.float64)
-        live = np.zeros(0, dtype=np.float64)
+        duty, live = np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
     starts_a = epoch + (m_first + np.arange(nseg)) * seg_n / fs
     used = np.flatnonzero((live >= params.min_duty) & (duty > 0))
     sx = np.full(nseg, np.nan)
     ratio = np.full(freqs.size, np.nan)
     line_bins = np.zeros(freqs.size, dtype=bool)
     if used.size:
-        n_used = int(used.size)
-        n_freq = int(freqs.size)
+        n_used, n_freq = int(used.size), int(freqs.size)
         P = np.empty((n_used, n_freq), dtype=np.float64)
         batch_sz = min(256, n_used)
         X_batch = np.empty((batch_sz, seg_n), dtype=np.float64)
@@ -1649,17 +794,14 @@ def estimate_noise(
         fs_t2 = fs * t2
         for b0 in range(0, n_used, batch_sz):
             b1 = min(b0 + batch_sz, n_used)
-            blen = b1 - b0
-            xb = X_batch if blen == batch_sz else X_batch[:blen]
-            fb = F_batch if blen == batch_sz else F_batch[:blen]
+            xb, fb = X_batch[: b1 - b0], F_batch[: b1 - b0]
             _fill_tapered_batch_nb(data_arr, a0, seg_n, used, b0, b1, taper, xb)
-            _rfft_2d_axis1(xb, out=fb)
+            rfft(xb, axis=1, out=fb)
             _periodogram_batch_nb(fb, duty, used, b0, b1, fs_t2, P)
         del X_batch, F_batch
 
         keep = flat.copy()
         sx_u = _row_medians_masked_nb(P, np.flatnonzero(keep))  # first pass: median of exponential bins
-        skirt = np.ones(2 * halfwidth + 1, dtype=bool)
         for _ in range(3):
             ratio = _weighted_col_mean(P, sx_u)
             line_bins = find_lines(ratio, flat, n_used, params)
@@ -1680,8 +822,7 @@ def estimate_noise(
 
     ok = np.isfinite(sx)
     if ok.any():
-        wts = duty[ok]
-        sx_ok = sx[ok]
+        wts, sx_ok = duty[ok], sx[ok]
         wts_sum = float(np.sum(wts))
         mean_sx = float(np.sum(wts * sx_ok) / wts_sum)
         harm_sx = float(wts_sum / np.sum(wts / sx_ok))
@@ -1693,12 +834,15 @@ def estimate_noise(
 
     seeds = find_lines(ratio, flat, max(int(used.size), 1), params) if used.size else np.zeros(freqs.size, bool)
     lab, nlab = ndimage.label(seeds)
-    peaks = (np.array(ndimage.maximum_position(ratio, lab, index=np.arange(1, nlab + 1)), dtype=np.int64).ravel()
-             if nlab else np.zeros(0, np.int64))
+    peaks = (
+        np.array(ndimage.maximum_position(ratio, lab, index=np.arange(1, nlab + 1)), dtype=np.int64).ravel()
+        if nlab
+        else np.zeros(0, np.int64)
+    )
     # broad features: the runs of excluded bins that hold a broad-line bin
     b_lo = b_hi = b_peak = np.zeros(0)
     if used.size:
-        narrow = ndimage.binary_dilation(seeds, structure=np.ones(2 * halfwidth + 1, dtype=bool))
+        narrow = ndimage.binary_dilation(seeds, structure=skirt)
         broad_bins = find_broad_lines(ratio, flat & ~narrow, int(used.size), df, params)
         blab, nb = ndimage.label(broad_bins)
         if nb:
@@ -1711,11 +855,8 @@ def estimate_noise(
         sqrt_sx_harmonic=float(np.sqrt(harm_sx)),
         sqrt_sx_median=float(np.sqrt(med_sx)),
         segments={
-            "gps_start": starts_a,
-            "duration": np.full(nseg, float(params.segment)),
-            "duty": duty,
-            "live": live,
-            "sx": sx,
+            "gps_start": starts_a, "duration": np.full(nseg, float(params.segment)),
+            "duty": duty, "live": live, "sx": sx,
         },
         spectrum={"freq": fmin + freqs, "ratio": ratio, "flat": flat, "excluded": line_bins},
         lines={"freq": fmin + freqs[peaks], "ratio": ratio[peaks] if peaks.size else np.zeros(0)},
@@ -1742,6 +883,29 @@ def gwosc_antialias_gain(f: npt.ArrayLike) -> npt.NDArray[np.float64]:
     return np.abs(h) ** 2
 
 
+def _init_seg_scales(
+    data: npt.NDArray[np.float64], window: npt.NDArray[np.floating], n0: int, fs: float, segment: float,
+    min_live: float = 0.25,
+) -> tuple[int, int, int, npt.NDArray[np.float64], npt.NDArray[np.bool_], npt.NDArray[np.float64], npt.NDArray[np.bool_]]:
+    seg_n = int(round(segment * fs))
+    m0, m1 = n0 // seg_n, (n0 + data.size - 1) // seg_n + 1
+    n_segs, pad_lo, min_count = m1 - m0, n0 - m0 * seg_n, max(8, int(min_live * seg_n))
+    raw_scale = np.empty(n_segs, dtype=np.float64)
+    raw_ok = np.empty(n_segs, dtype=np.bool_)
+    filled_scale = np.empty(n_segs, dtype=np.float64)
+    dirty = np.ones(n_segs, dtype=np.bool_)
+    _update_dirty_seg_scales_nb(data, window, dirty, raw_scale, raw_ok, filled_scale, seg_n, pad_lo, min_count)
+    return seg_n, pad_lo, min_count, raw_scale, raw_ok, filled_scale, dirty
+
+
+def _expand_scale(
+    filled_scale: npt.NDArray[np.float64], seg_n: int, pad_lo: int, n: int, out: npt.NDArray[np.float64] | None
+) -> npt.NDArray[np.float64]:
+    res = out if (out is not None and out.shape == (n,) and out.dtype == np.float64) else np.empty(n, dtype=np.float64)
+    _expand_seg_scale_nb(filled_scale, seg_n, pad_lo, res)
+    return res
+
+
 def robust_scale(
     data: npt.NDArray[np.float64],
     window: npt.NDArray[np.floating],
@@ -1763,22 +927,34 @@ def robust_scale(
     """
     del epoch  # grid origin is encoded in n0
     data_arr = np.asarray(data, dtype=np.float64)
-    n = data_arr.size
-    if n == 0:
+    if data_arr.size == 0:
         return out[:0] if out is not None else np.zeros(0, dtype=np.float64)
-    win_arr = np.asarray(window)
-    if win_arr.dtype not in (np.float32, np.float64):
-        win_arr = np.asarray(win_arr, dtype=np.float64)
-    seg_n = int(round(segment * fs))
-    m0 = n0 // seg_n
-    m1 = (n0 + n - 1) // seg_n + 1
-    n_segs = m1 - m0
-    pad_lo = n0 - m0 * seg_n
-    min_count = max(8, int(min_live * seg_n))
-    _, _, filled_scale = _init_seg_scales_nb(data_arr, win_arr, n_segs, seg_n, pad_lo, min_count)
-    res = out if (out is not None and out.shape == (n,) and out.dtype == np.float64) else np.empty(n, dtype=np.float64)
-    _expand_seg_scale_nb(filled_scale, seg_n, pad_lo, res)
-    return res
+    seg_n, pad_lo, _, _, _, filled_scale, _ = _init_seg_scales(
+        data_arr, _as_float_array(window), n0, fs, segment, min_live
+    )
+    return _expand_scale(filled_scale, seg_n, pad_lo, data_arr.size, out)
+
+
+def _veto_scan(
+    data: npt.NDArray[np.float64], window: npt.NDArray[np.floating], scale: npt.NDArray[np.float64], *,
+    seg_n: int = 0, pad_lo: int = 0, do_nb: bool = False, extent: float = 0.0, seed: float = 0.0, pad: int = 0,
+    W_arr: npt.NDArray[np.int64] = _EMPTY_I64, step_arr: npt.NDArray[np.int64] = _EMPTY_I64,
+    pre_thr_arr: npt.NDArray[np.float64] = _EMPTY_F64, min_live: float = 0.75,
+):
+    """Run :func:`_veto_scan_nb`, automatically growing output buffer capacities on overflow."""
+    R = (1 << int(W_arr.max()).bit_length()) if W_arr.size else 2
+    max_nb, max_cand = 4096, 65536
+    while True:
+        nb_a, nb_b, nb_pk, n_ok, cs, ca, ck, cm, nb_ovf, cand_ovf = _veto_scan_nb(
+            data, window, scale, seg_n, pad_lo, do_nb, extent, seed, pad,
+            W_arr, step_arr, pre_thr_arr, min_live, R, max_nb, max_cand,
+        )
+        if not nb_ovf and not cand_ovf:
+            return nb_a, nb_b, nb_pk, n_ok, cs, ca, ck, cm
+        if nb_ovf:
+            max_nb *= 8
+        if cand_ovf:
+            max_cand *= 8
 
 
 def narrowband_veto(
@@ -1803,15 +979,10 @@ def narrowband_veto(
     """
     if not params.enabled or data.size == 0:
         return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0)
-    scale_arr = np.asarray(scale, dtype=np.float64)
-    max_nb = 4096
-    while True:
-        res_a, res_b, res_pk, overflow = _narrowband_veto_sample_scale_nb(
-            data, window, scale_arr, float(params.extent), float(params.seed), int(params.pad), max_nb
-        )
-        if not overflow:
-            break
-        max_nb *= 8
+    res_a, res_b, res_pk, *_ = _veto_scan(
+        data, window, np.asarray(scale, dtype=np.float64),
+        do_nb=True, extent=float(params.extent), seed=float(params.seed), pad=int(params.pad),
+    )
     if res_a.size > 0:
         _zero_ranges_nb(data, window, mask, res_a, res_b)
     return res_a, res_b, res_pk
@@ -1819,7 +990,7 @@ def narrowband_veto(
 
 def _prepare_ep_scales(
     n: int, fs: float, params: VetoParams, min_live: float
-) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.float64], list[int], int]:
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.float64], list[int]]:
     """Build active excess-power window arrays and exact lower-bound prefilter thresholds."""
     Ws: list[int] = []
     steps: list[int] = []
@@ -1836,57 +1007,8 @@ def _prepare_ep_scales(
         k_mins.append(k_min)
         pre_thrs.append(_chi2_min_bound(W, k_min, p_max))
     if not Ws:
-        empty_i = np.zeros(0, dtype=np.int64)
-        return empty_i, empty_i, np.zeros(0, dtype=np.float64), [], 2
-    W_max = max(Ws)
-    R = 1
-    while R <= W_max:
-        R <<= 1
-    return (
-        np.array(Ws, dtype=np.int64),
-        np.array(steps, dtype=np.int64),
-        np.array(pre_thrs, dtype=np.float64),
-        k_mins,
-        R,
-    )
-
-
-def _filter_ep_scale_candidates(
-    m_idx: int,
-    W: int,
-    k_min: int,
-    n_ok: int,
-    false_alarm: float,
-    cand_s: npt.NDArray[np.int64],
-    cand_a: npt.NDArray[np.int64],
-    cand_k: npt.NDArray[np.int64],
-    cand_m: npt.NDArray[np.float64],
-) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], list[tuple[int, int, float]]]:
-    """Exact chi2.isf test on prefiltered candidates for scale *m_idx*."""
-    if n_ok <= 0 or cand_s.size == 0:
-        empty = np.zeros(0, dtype=np.int64)
-        return empty, empty, []
-    p = float(false_alarm) / int(n_ok)
-    strict_min = _chi2_min_bound(W, k_min, p)
-    sel = np.flatnonzero((cand_s == m_idx) & (cand_m > strict_min))
-    if sel.size == 0:
-        empty = np.zeros(0, dtype=np.int64)
-        return empty, empty, []
-    hit_starts: list[int] = []
-    hit_stops: list[int] = []
-    hits: list[tuple[int, int, float]] = []
-    for idx in sel:
-        mv = float(cand_m[idx])
-        kv = int(cand_k[idx])
-        if mv > _chi2_mean_thr(kv, p):
-            a = int(cand_a[idx])
-            hit_starts.append(a)
-            hit_stops.append(a + W)
-            hits.append((a, a + W, mv))
-    if not hits:
-        empty = np.zeros(0, dtype=np.int64)
-        return empty, empty, []
-    return np.array(hit_starts, dtype=np.int64), np.array(hit_stops, dtype=np.int64), hits
+        return _EMPTY_I64, _EMPTY_I64, _EMPTY_F64, []
+    return np.array(Ws, np.int64), np.array(steps, np.int64), np.array(pre_thrs, np.float64), k_mins
 
 
 def _merge_intervals(
@@ -1909,6 +1031,60 @@ def _merge_intervals(
         np.array([r[1] for r in ranges], np.int64),
         np.array([r[2] for r in ranges], np.float64),
     )
+
+
+def _run_ep_scales(
+    data: npt.NDArray[np.float64], window: npt.NDArray[np.floating], mask: npt.NDArray[np.bool_],
+    scale: npt.NDArray[np.float64], seg_n: int, pad_lo: int,
+    W_arr: npt.NDArray[np.int64], step_arr: npt.NDArray[np.int64], pre_thr_arr: npt.NDArray[np.float64],
+    k_mins: list[int], false_alarm: float, min_live: float,
+    dirty: npt.NDArray[np.bool_] | None = None,
+    initial_scan: tuple[npt.NDArray, npt.NDArray, npt.NDArray, npt.NDArray, npt.NDArray] | None = None,
+) -> list[tuple[int, int, float]]:
+    """Consume multi-scale excess-power candidates shortest-first, rescanning after each hitting scale."""
+    M = int(W_arr.size)
+    all_hits: list[tuple[int, int, float]] = []
+    cur = 0
+    pending = initial_scan
+    while cur < M:
+        if pending is not None:
+            n_ok_arr, cand_s, cand_a, cand_k, cand_m = pending
+            pending = None
+        else:
+            _, _, _, n_ok_arr, cand_s, cand_a, cand_k, cand_m = _veto_scan(
+                data, window, scale, seg_n=seg_n, pad_lo=pad_lo, min_live=min_live,
+                W_arr=np.ascontiguousarray(W_arr[cur:]), step_arr=np.ascontiguousarray(step_arr[cur:]),
+                pre_thr_arr=np.ascontiguousarray(pre_thr_arr[cur:]),
+            )
+        rescan = False
+        for rel_m in range(M - cur):
+            abs_m = cur + rel_m
+            n_ok = int(n_ok_arr[rel_m])
+            if n_ok <= 0 or cand_s.size == 0:
+                continue
+            W = int(W_arr[abs_m])
+            p = float(false_alarm) / n_ok
+            sel = np.flatnonzero((cand_s == rel_m) & (cand_m > _chi2_min_bound(W, k_mins[abs_m], p)))
+            if sel.size == 0:
+                continue
+            sc_hits = [
+                (int(cand_a[idx]), int(cand_a[idx]) + W, float(cand_m[idx]))
+                for idx in sel
+                if float(cand_m[idx]) > _chi2_mean_thr(int(cand_k[idx]), p)
+            ]
+            if sc_hits:
+                all_hits.extend(sc_hits)
+                hs = np.array([h[0] for h in sc_hits], dtype=np.int64)
+                he = np.array([h[1] for h in sc_hits], dtype=np.int64)
+                _zero_ranges_nb(data, window, mask, hs, he)
+                if dirty is not None:
+                    _mark_dirty_ranges_nb(dirty, hs, he, seg_n, pad_lo)
+                cur = abs_m + 1
+                rescan = True
+                break
+        if not rescan:
+            break
+    return all_hits
 
 
 def excess_power_veto(
@@ -1940,54 +1116,14 @@ def excess_power_veto(
     """
     if not params.enabled or not params.excess_scales or data.size == 0:
         return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0)
-    W_arr, step_arr, pre_thr_arr, k_mins, _ = _prepare_ep_scales(data.size, fs, params, min_live)
-    M = int(W_arr.size)
-    if M == 0:
+    W_arr, step_arr, pre_thr_arr, k_mins = _prepare_ep_scales(data.size, fs, params, min_live)
+    if W_arr.size == 0:
         return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0)
-
-    scale_arr = np.asarray(scale, dtype=np.float64)
-    all_hits: list[tuple[int, int, float]] = []
-    cur = 0
-    max_cand = 65536
-    while cur < M:
-        sub_W = W_arr[cur:]
-        sub_step = step_arr[cur:]
-        sub_pre = pre_thr_arr[cur:]
-        W_max = int(sub_W.max())
-        sub_R = 1
-        while sub_R <= W_max:
-            sub_R <<= 1
-        while True:
-            n_ok_arr, cand_s, cand_a, cand_k, cand_m, overflow = _ep_scan_sample_scale_nb(
-                data, window, scale_arr, sub_W, sub_step, sub_pre, float(min_live), sub_R, max_cand
-            )
-            if not overflow:
-                break
-            max_cand *= 8
-        rescan = False
-        for rel_m in range(sub_W.size):
-            abs_m = cur + rel_m
-            hs, he, sc_hits = _filter_ep_scale_candidates(
-                rel_m,
-                int(W_arr[abs_m]),
-                k_mins[abs_m],
-                int(n_ok_arr[rel_m]),
-                params.excess_false_alarm,
-                cand_s,
-                cand_a,
-                cand_k,
-                cand_m,
-            )
-            if sc_hits:
-                all_hits.extend(sc_hits)
-                _zero_ranges_nb(data, window, mask, hs, he)
-                cur = abs_m + 1
-                rescan = True
-                break
-        if not rescan:
-            break
-
-    return _merge_intervals(all_hits)
+    hits = _run_ep_scales(
+        data, window, mask, np.asarray(scale, dtype=np.float64), 0, 0,
+        W_arr, step_arr, pre_thr_arr, k_mins, params.excess_false_alarm, float(min_live),
+    )
+    return _merge_intervals(hits)
 
 
 def mean_psd(
@@ -2016,9 +1152,7 @@ def mean_psd(
     order = np.argsort(g0)
     g0_s = np.asarray(g0, dtype=np.float64)[order]
     g1_s = np.maximum.accumulate(np.asarray(g1, dtype=np.float64)[order]) if len(g1) else np.asarray(g1, dtype=np.float64)
-    strain_arr = np.asarray(strain)
-    if strain_arr.dtype not in (np.float32, np.float64):
-        strain_arr = np.asarray(strain_arr, dtype=np.float64)
+    strain_arr = _as_float_array(strain)
     buf = np.empty(nper, dtype=np.float64)
     fft_buf = np.empty(n_freq, dtype=np.complex128)
     for a, b in stretches:
@@ -2028,15 +1162,16 @@ def mean_psd(
             k = int(np.searchsorted(g0_s, t + seg))
             if k == 0 or g1_s[k - 1] <= t:
                 i0 = int(round((t - gps_start) * fs))
-                _taper_segment_nb(strain_arr, i0, win, buf)
-                _rfft_1d(buf, out=fft_buf)
+                buf[:] = strain_arr[i0 : i0 + nper]
+                buf *= win
+                rfft(buf, out=fft_buf)
                 _accum_psd_nb(fft_buf, scale, total)
                 count += 1
             t += seg
     return total, count
 
 
-_SORTED_FREQS_CACHE: tuple[int, int, float, float, bool] = (0, 0, 0.0, 0.0, False)
+_SORTED_FREQS_CACHE: tuple[int, int, float, float, float, bool] = (0, 0, 0.0, 0.0, 0.0, False)
 
 
 def _freqs_is_sorted(freqs: npt.NDArray[np.float64]) -> bool:
@@ -2045,11 +1180,11 @@ def _freqs_is_sorted(freqs: npt.NDArray[np.float64]) -> bool:
     if n < 2:
         return True
     if n <= 512:
-        return bool(_is_nondecreasing_nb(freqs))
-    key = (id(freqs), n, float(freqs[0]), float(freqs[-1]))
-    if _SORTED_FREQS_CACHE[:4] == key:
-        return _SORTED_FREQS_CACHE[4]
-    is_s = bool(_is_nondecreasing_nb(freqs))
+        return bool(np.all(freqs[1:] >= freqs[:-1]))
+    key = (id(freqs), n, float(freqs[0]), float(freqs[n >> 1]), float(freqs[-1]))
+    if _SORTED_FREQS_CACHE[:5] == key:
+        return _SORTED_FREQS_CACHE[5]
+    is_s = bool(np.all(freqs[1:] >= freqs[:-1]))
     _SORTED_FREQS_CACHE = (*key, is_s)
     return is_s
 
@@ -2087,19 +1222,12 @@ def inband_shape(
     if freqs_arr.size > 64 and _freqs_is_sorted(freqs_arr):
         i0 = max(0, int(np.searchsorted(freqs_arr, fc - hw, side="left")) - 2)
         i1 = min(freqs_arr.size, int(np.searchsorted(freqs_arr, fc + hw, side="right")) + 2)
-        f_sub = freqs_arr[i0:i1]
-        p_sub = psd_arr[i0:i1]
-        sel = (np.abs(f_sub - fc) <= hw) & (p_sub > 0)
-        if sel.sum() < 6:
-            return None
-        u = f_sub[sel] - fc
-        y = np.log(p_sub[sel])
-    else:
-        sel = (np.abs(freqs_arr - fc) <= hw) & (psd_arr > 0)
-        if sel.sum() < 6:
-            return None
-        u = freqs_arr[sel] - fc
-        y = np.log(psd_arr[sel])
+        freqs_arr, psd_arr = freqs_arr[i0:i1], psd_arr[i0:i1]
+    sel = (np.abs(freqs_arr - fc) <= hw) & (psd_arr > 0)
+    if sel.sum() < 6:
+        return None
+    u = freqs_arr[sel] - fc
+    y = np.log(psd_arr[sel])
     keep = np.ones(u.size, dtype=bool)
     deg = 3 if u.size >= 40 else (2 if u.size >= 8 else 1)
     coef = np.zeros(deg + 1)
@@ -2165,41 +1293,18 @@ def veto_band(
         empty = {"start": np.zeros(0, np.int64), "stop": np.zeros(0, np.int64), "peak": np.zeros(0, np.float64)}
         return dict(empty), dict(empty), scale_arr, passes
 
-    seg_n = int(round(segment * fs))
-    m0 = n0 // seg_n
-    m1 = (n0 + n - 1) // seg_n + 1
-    n_segs = m1 - m0
-    pad_lo = n0 - m0 * seg_n
-    min_count = max(8, int(0.25 * seg_n))
-
-    raw_scale, raw_ok, filled_scale = _init_seg_scales_nb(data, window, n_segs, seg_n, pad_lo, min_count)
-    dirty = np.zeros(n_segs, dtype=np.bool_)
-
-    W_arr, step_arr, pre_thr_arr, k_mins, R = _prepare_ep_scales(n, fs, params, 0.75)
-    M = int(W_arr.size)
-    extent = float(params.extent)
-    seed = float(params.seed)
-    pad = int(params.pad)
+    seg_n, pad_lo, min_count, raw_scale, raw_ok, filled_scale, dirty = _init_seg_scales(data, window, n0, fs, segment)
+    W_arr, step_arr, pre_thr_arr, k_mins = _prepare_ep_scales(n, fs, params, 0.75)
+    extent, seed, pad = float(params.extent), float(params.seed), int(params.pad)
 
     acc_nb: list[tuple[int, int, float]] = []
     acc_ep: list[tuple[int, int, float]] = []
     passes = 0
-    max_nb = 4096
-    max_cand = 65536
-
     for passes in range(1, max_passes + 1):
-        while True:
-            nb_a, nb_b, nb_pk, n_ok_arr, cand_s, cand_a, cand_k, cand_m, nb_ovf, cand_ovf = _fused_nb_ep_seg_scale_nb(
-                data, window, filled_scale, seg_n, pad_lo, extent, seed, pad, W_arr, step_arr, pre_thr_arr, 0.75, R,
-                max_nb, max_cand,
-            )
-            if not nb_ovf and not cand_ovf:
-                break
-            if nb_ovf:
-                max_nb *= 8
-            if cand_ovf:
-                max_cand *= 8
-
+        nb_a, nb_b, nb_pk, n_ok_arr, cand_s, cand_a, cand_k, cand_m = _veto_scan(
+            data, window, filled_scale, seg_n=seg_n, pad_lo=pad_lo, do_nb=True,
+            extent=extent, seed=seed, pad=pad, W_arr=W_arr, step_arr=step_arr, pre_thr_arr=pre_thr_arr,
+        )
         n_nb_hits = int(nb_a.size)
         if n_nb_hits > 0:
             _zero_ranges_nb(data, window, mask, nb_a, nb_b)
@@ -2207,91 +1312,20 @@ def veto_band(
             acc_nb.extend(zip(nb_a.tolist(), nb_b.tolist(), nb_pk.tolist()))
 
         pass_ep_hits: list[tuple[int, int, float]] = []
-        if M > 0:
-            if n_nb_hits == 0:
-                cur = 0
-                rescan = False
-                for rel_m in range(M):
-                    hs, he, sc_hits = _filter_ep_scale_candidates(
-                        rel_m,
-                        int(W_arr[rel_m]),
-                        k_mins[rel_m],
-                        int(n_ok_arr[rel_m]),
-                        params.excess_false_alarm,
-                        cand_s,
-                        cand_a,
-                        cand_k,
-                        cand_m,
-                    )
-                    if sc_hits:
-                        pass_ep_hits.extend(sc_hits)
-                        _zero_ranges_nb(data, window, mask, hs, he)
-                        _mark_dirty_ranges_nb(dirty, hs, he, seg_n, pad_lo)
-                        cur = rel_m + 1
-                        rescan = True
-                        break
-                if not rescan:
-                    cur = M
-            else:
-                cur = 0
+        if W_arr.size > 0:
+            init_scan = (n_ok_arr, cand_s, cand_a, cand_k, cand_m) if n_nb_hits == 0 else None
+            pass_ep_hits = _run_ep_scales(
+                data, window, mask, filled_scale, seg_n, pad_lo,
+                W_arr, step_arr, pre_thr_arr, k_mins, params.excess_false_alarm, 0.75,
+                dirty=dirty, initial_scan=init_scan,
+            )
+            acc_ep.extend(pass_ep_hits)
 
-            while cur < M:
-                sub_W = np.ascontiguousarray(W_arr[cur:])
-                sub_step = np.ascontiguousarray(step_arr[cur:])
-                sub_pre = np.ascontiguousarray(pre_thr_arr[cur:])
-                W_max = int(sub_W.max())
-                sub_R = 1
-                while sub_R <= W_max:
-                    sub_R <<= 1
-                while True:
-                    n_ok_sub, cs_sub, ca_sub, ck_sub, cm_sub, cand_ovf = _ep_scan_seg_scale_nb(
-                        data, window, filled_scale, seg_n, pad_lo, sub_W, sub_step, sub_pre, 0.75, sub_R, max_cand
-                    )
-                    if not cand_ovf:
-                        break
-                    max_cand *= 8
-                rescan = False
-                for rel_m in range(sub_W.size):
-                    abs_m = cur + rel_m
-                    hs, he, sc_hits = _filter_ep_scale_candidates(
-                        rel_m,
-                        int(W_arr[abs_m]),
-                        k_mins[abs_m],
-                        int(n_ok_sub[rel_m]),
-                        params.excess_false_alarm,
-                        cs_sub,
-                        ca_sub,
-                        ck_sub,
-                        cm_sub,
-                    )
-                    if sc_hits:
-                        pass_ep_hits.extend(sc_hits)
-                        _zero_ranges_nb(data, window, mask, hs, he)
-                        _mark_dirty_ranges_nb(dirty, hs, he, seg_n, pad_lo)
-                        cur = abs_m + 1
-                        rescan = True
-                        break
-                if not rescan:
-                    break
-
-        if pass_ep_hits:
-            xa, xb, xm = _merge_intervals(pass_ep_hits)
-            acc_ep.extend(zip(xa.tolist(), xb.tolist(), xm.tolist()))
-            n_ep_hits = int(xa.size)
-        else:
-            n_ep_hits = 0
-
-        if n_nb_hits == 0 and n_ep_hits == 0:
+        if n_nb_hits == 0 and not pass_ep_hits:
             break
         _update_dirty_seg_scales_nb(data, window, dirty, raw_scale, raw_ok, filled_scale, seg_n, pad_lo, min_count)
 
-    scale_arr = (
-        scale_out
-        if (scale_out is not None and scale_out.shape == (n,) and scale_out.dtype == np.float64)
-        else np.empty(n, dtype=np.float64)
-    )
-    _expand_seg_scale_nb(filled_scale, seg_n, pad_lo, scale_arr)
-
+    scale_arr = _expand_scale(filled_scale, seg_n, pad_lo, n, scale_out)
     na_m, nb_m, np_m = _merge_intervals(acc_nb)
     ea_m, eb_m, ep_m = _merge_intervals(acc_ep)
     return (
@@ -2378,7 +1412,7 @@ def segment_veto(
             denom = fs * float(np.dot(w_sub * w_sub, taper2))
             seg_buf[:L] = data[a + i0 : a + i1] * taper
             seg_buf[L:] = 0.0
-            _rfft_1d(seg_buf, out=fft_buf)
+            rfft(seg_buf, out=fft_buf)
             F_keep = fft_buf[keep]
             sx[m] = float(2.0 * np.mean(F_keep.real * F_keep.real + F_keep.imag * F_keep.imag) / denom)
 
