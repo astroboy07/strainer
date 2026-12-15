@@ -68,7 +68,6 @@ __all__ = [
     "BandDesign",
     "FFTChannelizer",
     "Reader",
-    "channelize_block",
     "design_band",
     "kaiser_cum",
     "kaiser_ft",
@@ -118,57 +117,37 @@ def _fold_bands_tile_kernel(
 ) -> None:
     """Fold *n_rows* bands (rows ``r0 .. r0 + n_rows - 1``) of one bandwidth *B* into *Y_tile*.
 
-    For ``0 <= kfold`` and ``K <= M + 1`` (all ``fold_frac <= 0.5`` configurations), uses
-    two unit-stride contiguous SIMD loops + at most one wrap-around endpoint accumulate,
-    preserving the exact IEEE-754 addition order of ``np.bincount`` with zero indirect
-    index writes and zero preliminary zero-fill when ``K >= M``.
+    For ``0 <= kfold <= M`` and ``K <= M + 1`` (all ``fold_frac <= 0.5`` configurations),
+    uses unit-stride contiguous SIMD loops plus at most one wrap-around endpoint accumulate,
+    preserving the exact IEEE-754 addition order of ``np.bincount``.
     """
     K = base_gain.shape[0]
     fast_cyclic = (kfold >= 0) and (K <= M + 1) and (kfold <= M)
+    tail_start = M - kfold
+    pos_end = min(K, M) - kfold
+    wrap_m = 0 if kfold == 0 else tail_start
 
     for t in range(n_rows):
         idx = r0 + t
         lo = lo_arr[idx]
         sr = shape_row[idx]
+        gain = base_gain if sr < 0 else flat_gains[sr]
 
         if fast_cyclic:
-            if kfold == 0:
-                for j in range(K):
-                    g = base_gain[j] if sr < 0 else flat_gains[sr, j]
-                    Y_tile[t, j] = X[lo + j] * g
-                for m in range(K, M):
-                    Y_tile[t, m] = 0.0 + 0.0j
-            elif K <= M:
-                tail_start = M - kfold
-                for j in range(kfold):
-                    g = base_gain[j] if sr < 0 else flat_gains[sr, j]
-                    Y_tile[t, tail_start + j] = X[lo + j] * g
-                pos_end = K - kfold
-                for m in range(pos_end):
-                    j = m + kfold
-                    g = base_gain[j] if sr < 0 else flat_gains[sr, j]
-                    Y_tile[t, m] = X[lo + j] * g
-                for m in range(pos_end, tail_start):
-                    Y_tile[t, m] = 0.0 + 0.0j
-            else:
-                # K == M + 1 (standard fold_frac == 0.5 with even BT): covers all M bins + 1 endpoint wrap
-                tail_start = M - kfold
-                for j in range(kfold):
-                    g = base_gain[j] if sr < 0 else flat_gains[sr, j]
-                    Y_tile[t, tail_start + j] = X[lo + j] * g
-                for m in range(tail_start):
-                    j = m + kfold
-                    g = base_gain[j] if sr < 0 else flat_gains[sr, j]
-                    Y_tile[t, m] = X[lo + j] * g
-                g_last = base_gain[M] if sr < 0 else flat_gains[sr, M]
-                Y_tile[t, tail_start] = Y_tile[t, tail_start] + X[lo + M] * g_last
+            for j in range(kfold):
+                Y_tile[t, tail_start + j] = X[lo + j] * gain[j]
+            for m in range(pos_end):
+                Y_tile[t, m] = X[lo + m + kfold] * gain[m + kfold]
+            for m in range(pos_end, tail_start):
+                Y_tile[t, m] = 0.0 + 0.0j
+            if K == M + 1:
+                Y_tile[t, wrap_m] = Y_tile[t, wrap_m] + X[lo + M] * gain[M]
         else:
             for m in range(M):
                 Y_tile[t, m] = 0.0 + 0.0j
             for j in range(K):
-                g = base_gain[j] if sr < 0 else flat_gains[sr, j]
                 fm = fold_idx[j]
-                Y_tile[t, fm] = Y_tile[t, fm] + X[lo + j] * g
+                Y_tile[t, fm] = Y_tile[t, fm] + X[lo + j] * gain[j]
 
 
 @numba.njit(nogil=True, cache=True)
@@ -186,42 +165,13 @@ def _extract_hop_phasor_kernel(
     """Apply exact global-epoch heterodyne phasor and extract central ``hop`` real samples ``2 Re[ph * z]``."""
     den = phasor_lut.shape[0]
     for t in range(n_rows):
-        rem = (fmin_rem[r0 + t] * dt_rem) % den
-        ph = phasor_lut[rem]
+        dst_r = r0 + t
+        ph = phasor_lut[(fmin_rem[dst_r] * dt_rem) % den]
         pr = ph.real
         pi = ph.imag
-        dst_r = r0 + t
         for k in range(sph):
             z = Y_tile[t, n_lo + k]
             out_2d[dst_r, k] = 2.0 * (z.real * pr - z.imag * pi)
-
-
-@numba.njit(nogil=True, cache=True)
-def _fold_single_band_kernel(
-    X: npt.NDArray[np.complex128],
-    lo: int,
-    gain: npt.NDArray[np.float64],
-    fold_idx: npt.NDArray[np.int64],
-    kfold: int,
-    M: int,
-    ph: complex,
-    Y_out: npt.NDArray[np.complex128],
-) -> None:
-    K = gain.shape[0]
-    if kfold >= 0 and K == M + 1 and kfold <= M:
-        tail_start = M - kfold
-        for j in range(kfold):
-            Y_out[tail_start + j] = (X[lo + j] * gain[j]) * ph
-        for m in range(tail_start):
-            j = m + kfold
-            Y_out[m] = (X[lo + j] * gain[j]) * ph
-        Y_out[tail_start] = Y_out[tail_start] + (X[lo + M] * gain[M]) * ph
-    else:
-        for m in range(M):
-            Y_out[m] = 0.0 + 0.0j
-        for j in range(K):
-            fm = fold_idx[j]
-            Y_out[fm] = Y_out[fm] + (X[lo + j] * gain[j]) * ph
 
 
 def warmup_channelizer() -> None:
@@ -234,11 +184,7 @@ def warmup_channelizer() -> None:
     fi = np.mod(np.arange(-4, 13), 16).astype(np.int64)
     Y_tile = np.empty((1, 16), dtype=np.complex128)
     _fold_bands_tile_kernel(X, lo_arr, sr, bg, fg, fi, 4, 16, 0, 1, Y_tile)
-    f_rem = np.array([0], dtype=np.int64)
-    out_2d = np.empty((1, 8), dtype=np.float64)
-    _extract_hop_phasor_kernel(Y_tile, f_rem, 0, _PHASOR_LUT, 4, 8, 0, 1, out_2d)
-    Y_1d = np.empty(16, dtype=np.complex128)
-    _fold_single_band_kernel(X, 4, bg, fi, 4, 16, 1.0 + 0.0j, Y_1d)
+    _extract_hop_phasor_kernel(Y_tile, np.array([0], dtype=np.int64), 0, _PHASOR_LUT, 4, 8, 0, 1, np.empty((1, 8), dtype=np.float64))
 
 
 # ---------------------------------------------------------------------------
@@ -388,61 +334,32 @@ def design_band(
     )
 
 
+@dataclass(slots=True)
 class _BandwidthGroupPlan:
     """Precomputed compact tables and PID-local output buffer for all bands sharing bandwidth *B*."""
 
-    __slots__ = (
-        "B",
-        "band_indices",
-        "n_bands",
-        "M",
-        "kfold",
-        "n_lo",
-        "sph",
-        "tile_rows",
-        "lo_arr",
-        "fmin_rem",
-        "shape_row",
-        "base_gain",
-        "flat_gains",
-        "fold_index",
-        "_out_pid",
-        "_out_buf",
-    )
+    B: Fraction
+    band_indices: tuple[int, ...]
+    M: int
+    kfold: int
+    n_lo: int
+    sph: int
+    lo_arr: npt.NDArray[np.int64]
+    fmin_rem: npt.NDArray[np.int64]
+    shape_row: npt.NDArray[np.int64]
+    base_gain: npt.NDArray[np.float64]
+    flat_gains: npt.NDArray[np.float64]
+    fold_index: npt.NDArray[np.int64]
+    n_bands: int = field(init=False)
+    tile_rows: int = field(init=False)
+    _out_pid: int = field(default=-1, init=False)
+    _out_buf: npt.NDArray[np.float64] | None = field(default=None, init=False)
 
-    def __init__(
-        self,
-        B: Fraction,
-        band_indices: tuple[int, ...],
-        M: int,
-        kfold: int,
-        n_lo: int,
-        sph: int,
-        lo_arr: npt.NDArray[np.int64],
-        fmin_rem: npt.NDArray[np.int64],
-        shape_row: npt.NDArray[np.int64],
-        base_gain: npt.NDArray[np.float64],
-        flat_gains: npt.NDArray[np.float64],
-        fold_index: npt.NDArray[np.int64],
-    ) -> None:
-        self.B = B
-        self.band_indices = band_indices
-        self.n_bands = len(band_indices)
-        self.M = M
-        self.kfold = kfold
-        self.n_lo = n_lo
-        self.sph = sph
-        # Keep L2/L3-resident complex128 tile <= ~2 MB per worker for maximum 4-socket cache locality
-        max_tile = max(16, (2 * 1024 * 1024) // max(1, M * 16))
+    def __post_init__(self) -> None:
+        self.n_bands = len(self.band_indices)
+        # Keep L2/L3-resident complex128 tile <= ~2 MB per worker for multi-socket cache locality
+        max_tile = max(16, (2 * 1024 * 1024) // max(1, self.M * 16))
         self.tile_rows = min(self.n_bands, max_tile)
-        self.lo_arr = lo_arr
-        self.fmin_rem = fmin_rem
-        self.shape_row = shape_row
-        self.base_gain = base_gain
-        self.flat_gains = flat_gains
-        self.fold_index = fold_index
-        self._out_pid: int = -1
-        self._out_buf: npt.NDArray[np.float64] | None = None
 
     def get_out_buf(self) -> npt.NDArray[np.float64]:
         pid = os.getpid()
@@ -452,15 +369,13 @@ class _BandwidthGroupPlan:
         return self._out_buf
 
 
+@dataclass(slots=True)
 class _GroupedChannelizerPlan:
     """Compiled grouped plan across unique bandwidths *B* for :meth:`FFTChannelizer.channelize_grouped`."""
 
-    __slots__ = ("groups", "_tile_pid", "_tile_bufs")
-
-    def __init__(self, groups: dict[Fraction, _BandwidthGroupPlan]) -> None:
-        self.groups = groups
-        self._tile_pid: int = -1
-        self._tile_bufs: dict[tuple[int, int], npt.NDArray[np.complex128]] = {}
+    groups: dict[Fraction, _BandwidthGroupPlan]
+    _tile_pid: int = field(default=-1, init=False)
+    _tile_bufs: dict[tuple[int, int], npt.NDArray[np.complex128]] = field(default_factory=dict, init=False)
 
     def get_tile_buf(self, rows: int, M: int) -> npt.NDArray[np.complex128]:
         pid = os.getpid()
@@ -567,20 +482,16 @@ class FFTChannelizer:
         self._default_plan: _GroupedChannelizerPlan | None = None
         self._default_plan_shapes: list[tuple[float, ...] | None] | None = None
 
-        # Per-process reusable buffers (allocated lazily on first touch in each worker for 4-socket NUMA locality)
+        # Per-process reusable buffers (allocated lazily on first touch in each worker for NUMA locality)
         self._ws_pid: int = -1
         self._block_buf: npt.NDArray[np.float64] | None = None
         self._X_buf: npt.NDArray[np.complex128] | None = None
-        self._Y1d_bufs: dict[int, npt.NDArray[np.complex128]] = {}
-        self._Y1d_out_bufs: dict[int, npt.NDArray[np.complex128]] = {}
 
     def _ensure_worker_buffers(self) -> None:
         pid = os.getpid()
         if self._ws_pid != pid:
             self._block_buf = None
             self._X_buf = None
-            self._Y1d_bufs = {}
-            self._Y1d_out_bufs = {}
             self._ws_pid = pid
 
     def block_buffer(self) -> npt.NDArray[np.float64]:
@@ -614,25 +525,15 @@ class FFTChannelizer:
             return d.gain
         if self._eff_gains[i] is None or self._eff_shape_keys[i] != sh:
             freqs = float(self.fmin[i]) + self._rel_df[B]
-            g = np.ascontiguousarray(d.gain * self.shape_gain(i, freqs), dtype=np.float64)
-            self._eff_gains[i] = g
+            self._eff_gains[i] = np.ascontiguousarray(d.gain * self.shape_gain(i, freqs), dtype=np.float64)
             self._eff_shape_keys[i] = sh
         return self._eff_gains[i]  # type: ignore[return-value]
 
     def set_shape(self, i: int, shape: tuple[float, ...] | None) -> None:
         """Multiply band i's response by ``g(f) = exp(-sum_k a_k u^k / 2)``, ``u = f - fc``."""
-        sh = None if shape is None else tuple(float(v) for v in shape)
-        self.shapes[i] = sh
+        self.shapes[i] = None if shape is None else tuple(float(v) for v in shape)
         self._default_plan = None
-        if sh is None:
-            self._eff_gains[i] = None
-            self._eff_shape_keys[i] = None
-        else:
-            B = self.B[i]
-            d = self.designs[B]
-            freqs = float(self.fmin[i]) + self._rel_df[B]
-            self._eff_gains[i] = np.ascontiguousarray(d.gain * self.shape_gain(i, freqs), dtype=np.float64)
-            self._eff_shape_keys[i] = sh
+        self._effective_gain(i)
 
     def shape_gain(self, i: int, f: npt.ArrayLike) -> npt.NDArray[np.float64]:
         """The gain g of band i at absolute frequencies *f* (1 where no shape is set)."""
@@ -665,11 +566,6 @@ class FFTChannelizer:
         b1 = math.ceil((Fraction(gps_end) - self.t0) / self.hop)
         return range(b0, b1)
 
-    def _epoch_phasor(self, i: int, b: int) -> complex:
-        dt_rem = (self.block_start(b) - self.t0) % FREQ_GRID_DEN
-        rem = (self._fmin_rem[i] * dt_rem) % FREQ_GRID_DEN
-        return complex(_PHASOR_LUT[rem])
-
     # -- grouped batched execution --------------------------------------------
     def prepare_groups(
         self, rows_by_B: Mapping[Fraction, Sequence[int]] | None = None
@@ -689,7 +585,6 @@ class FFTChannelizer:
             if not idxs:
                 continue
             d = self.designs[B]
-            K = d.gain.size
             n_b = len(idxs)
             lo_arr = np.empty(n_b, dtype=np.int64)
             fmin_rem = np.empty(n_b, dtype=np.int64)
@@ -703,10 +598,11 @@ class FFTChannelizer:
                     shape_row[r] = len(flat_list)
                     flat_list.append(self._effective_gain(i))
 
-            if flat_list:
-                flat_gains = np.ascontiguousarray(np.stack(flat_list, axis=0), dtype=np.float64)
-            else:
-                flat_gains = np.empty((1, K), dtype=np.float64)
+            flat_gains = (
+                np.ascontiguousarray(np.stack(flat_list, axis=0), dtype=np.float64)
+                if flat_list
+                else np.empty((1, d.gain.size), dtype=np.float64)
+            )
 
             plans[B] = _BandwidthGroupPlan(
                 B=B,
@@ -748,7 +644,7 @@ class FFTChannelizer:
         else:
             plan = self.prepare_groups(groups)
 
-        X_c = np.ascontiguousarray(X, dtype=np.complex128)
+        X_c = X if (X.dtype == np.complex128 and X.flags.c_contiguous) else np.ascontiguousarray(X, dtype=np.complex128)
         dt_rem = int((self.block_start(b) - self.t0) % FREQ_GRID_DEN)
         out: dict[Fraction, npt.NDArray[np.float64]] = {}
 
@@ -791,34 +687,8 @@ class FFTChannelizer:
     # -- core -----------------------------------------------------------------
     def band_from_spectrum(self, X: npt.NDArray[np.complex128], i: int, b: int) -> npt.NDArray[np.float64]:
         """The ``hop * 2B`` output samples of band i from block b's spectrum X."""
-        self._ensure_worker_buffers()
         B = self.B[i]
-        d = self.designs[B]
-        M = d.M
-        Y = self._Y1d_bufs.get(M)
-        if Y is None:
-            Y = np.empty(M, dtype=np.complex128)
-            self._Y1d_bufs[M] = Y
-        Y_out = self._Y1d_out_bufs.get(M)
-        if Y_out is None:
-            Y_out = np.empty(M, dtype=np.complex128)
-            self._Y1d_out_bufs[M] = Y_out
-
-        X_c = X if (X.dtype == np.complex128 and X.flags.c_contiguous) else np.ascontiguousarray(X, dtype=np.complex128)
-        _fold_single_band_kernel(
-            X_c,
-            self._lo[i],
-            self._effective_gain(i),
-            d.fold_index,
-            -d.kmin,
-            M,
-            self._epoch_phasor(i, b),
-            Y,
-        )
-        _fft.ifft_unnorm(Y, axis=0, out=Y_out, workers=1)
-        n_lo = self._n_lo[B]
-        sph = self._sph[B]
-        return np.array(2.0 * Y_out[n_lo : n_lo + sph].real, dtype=np.float64)
+        return self.channelize_grouped(X, b, {B: (i,)})[B][0].copy()
 
     def iter_blocks(
         self, reader: Reader, gps_start: float | Fraction, gps_end: float | Fraction
@@ -883,14 +753,3 @@ class FFTChannelizer:
             "channelizer_guard_hz": 2 * transition_halfwidth(d0.beta, self.atten_db) / self.L,
             "fs_in": self.fs_in,
         }
-
-
-def channelize_block(
-    chan: FFTChannelizer,
-    block: npt.NDArray[np.floating],
-    b: int,
-    groups: _GroupedChannelizerPlan | Mapping[Fraction, Sequence[int]] | None = None,
-) -> dict[Fraction, npt.NDArray[np.float64]]:
-    """Convenience helper: zero-alloc ``float64`` ``rfft_block`` + ``channelize_grouped``."""
-    X = chan.rfft_block(block)
-    return chan.channelize_grouped(X, b, groups)
