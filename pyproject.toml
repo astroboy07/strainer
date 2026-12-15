@@ -25,7 +25,9 @@ classifiers = [
 ]
 # Tested with numpy 2.0.2, scipy 1.16.3, h5py 3.15.1 (ISSUES.md E2).
 dependencies = [
+    "ducc0>=0.34",
     "h5py>=3.9",
+    "numba>=0.59",
     "numpy>=1.26",
     "scipy>=1.11",
 ]

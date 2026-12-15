@@ -8,7 +8,12 @@ data edges (ISSUES.md C6).
 """
 from __future__ import annotations
 
+import math
+import multiprocessing as mp
+import os
 import re
+import sys
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,12 +41,23 @@ class RawFile:
         return self.gps_start + self.duration
 
 
+def _verify_meta_batch(batch: list[RawFile]) -> None:
+    for raw in batch:
+        meta = read_meta(raw.path)
+        if (meta["Detector"], meta["GPSstart"], meta["Duration"]) != (raw.ifo, raw.gps_start, raw.duration):
+            raise ValueError(
+                f"{raw.path.name}: name says {raw.ifo} {raw.gps_start}+{raw.duration} s but meta says "
+                f"{meta['Detector']} {meta['GPSstart']}+{meta['Duration']} s"
+            )
+
+
 def scan_directory(
     data_dir: str | Path,
     ifo: str,
     gps_range: tuple[float, float] | None = None,
     *,
     verify: bool = True,
+    workers: int = 1,
 ) -> list[RawFile]:
     """List the GWOSC files of one detector in *data_dir*, sorted by GPS start.
 
@@ -56,6 +72,8 @@ def scan_directory(
     verify
         Open each file and check that ``meta/Detector``, ``meta/GPSstart`` and
         ``meta/Duration`` agree with its name.
+    workers
+        Number of worker processes when *verify* is True.
 
     Raises
     ------
@@ -65,23 +83,28 @@ def scan_directory(
     """
     if ifo not in DETECTORS:
         raise ValueError(f"detector {ifo!r} is not one of {DETECTORS}")
+    base = Path(data_dir)
     files: list[RawFile] = []
-    for path in Path(data_dir).glob("*.hdf5"):
-        m = _NAME.match(path.name)
+    for name in os.listdir(base):
+        m = _NAME.match(name)
         if m is None or m["ifo"] != ifo:
             continue
-        raw = RawFile(int(m["gps"]), int(m["dur"]), ifo, path)
-        if gps_range is not None and not (raw.gps_end > gps_range[0] and raw.gps_start < gps_range[1]):
+        gps = int(m["gps"])
+        dur = int(m["dur"])
+        if gps_range is not None and not (gps + dur > gps_range[0] and gps < gps_range[1]):
             continue
-        if verify:
-            meta = read_meta(path)
-            if (meta["Detector"], meta["GPSstart"], meta["Duration"]) != (ifo, raw.gps_start, raw.duration):
-                raise ValueError(
-                    f"{path.name}: name says {ifo} {raw.gps_start}+{raw.duration} s but meta says "
-                    f"{meta['Detector']} {meta['GPSstart']}+{meta['Duration']} s"
-                )
-        files.append(raw)
+        files.append(RawFile(gps, dur, ifo, base / name))
     files.sort()
+    if verify and files:
+        if workers <= 1 or len(files) <= 1:
+            _verify_meta_batch(files)
+        else:
+            step = max(1, math.ceil(len(files) / (4 * workers)))
+            batches = [files[k : k + step] for k in range(0, len(files), step)]
+            ctx = mp.get_context("fork" if sys.platform.startswith("linux") else "spawn")
+            with ProcessPoolExecutor(max_workers=min(workers, len(batches)), mp_context=ctx) as ex:
+                for fut in [ex.submit(_verify_meta_batch, b) for b in batches]:
+                    fut.result()
     for a, b in zip(files, files[1:]):
         if b.gps_start < a.gps_end:
             raise ValueError(f"{a.path.name} and {b.path.name} overlap in time")
