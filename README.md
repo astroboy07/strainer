@@ -72,3 +72,7 @@ This writes:
 ```bash
 pytest          # 77 tests, about 100 s
 ```
+
+## License
+
+MIT, see [`LICENSE`](LICENSE). The FFT package that strainer installs, `ducc0`, has the GNU General Public License (version 2 or later): whoever passes on strainer together with it must follow that licence too.
